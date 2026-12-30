@@ -1,6 +1,6 @@
 //! 3D math primitives, transforms, cameras, rays, and bounding volumes.
 
-pub use glam::{DQuat, DVec3, Mat3, Mat4, Quat, Vec2, Vec3, Vec4};
+pub use glam::{DMat3, DQuat, DVec3, Mat3, Mat4, Quat, Vec2, Vec3, Vec4};
 
 /// 3D spatial transform (translation, rotation, scale).
 #[derive(Debug, Clone, Copy, PartialEq)]

@@ -7,6 +7,7 @@ members = [
     "crates/ab_assets",
     "crates/ab_animation",
     "crates/ab_particles",
+    "crates/ab_physics",
     "crates/ab_render",
     "crates/ab_platform",
     "crates/ab_engine",
@@ -15,6 +16,7 @@ members = [
     "games/particle_lab",
     "games/human_showcase",
     "games/human_body",
+    "games/metal_lab",
 ]
 
 [workspace.package]
@@ -29,6 +31,7 @@ ab_input = { path = "crates/ab_input" }
 ab_assets = { path = "crates/ab_assets" }
 ab_animation = { path = "crates/ab_animation" }
 ab_particles = { path = "crates/ab_particles" }
+ab_physics = { path = "crates/ab_physics" }
 ab_render = { path = "crates/ab_render" }
 ab_platform = { path = "crates/ab_platform" }
 ab_engine = { path = "crates/ab_engine" }
@@ -60,8 +63,11 @@ lto = true
 codegen-units = 1
 strip = true
 
-# Muscle and rigid-body simulation is too slow without optimization, even while developing.
+# Muscle, rigid-body and metal simulation is too slow without optimization, even while developing.
 [profile.dev.package.ab_animation]
+opt-level = 2
+
+[profile.dev.package.ab_physics]
 opt-level = 2
 
 [profile.dev.package.glam]

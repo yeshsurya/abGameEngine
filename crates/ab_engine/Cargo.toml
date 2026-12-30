@@ -11,6 +11,7 @@ ab_input.workspace = true
 ab_assets.workspace = true
 ab_animation.workspace = true
 ab_particles.workspace = true
+ab_physics.workspace = true
 ab_render.workspace = true
 ab_platform.workspace = true
 log.workspace = true

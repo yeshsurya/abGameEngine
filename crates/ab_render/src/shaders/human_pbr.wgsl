@@ -110,6 +110,19 @@ fn vs_main(v: SkinnedVertexInput) -> VertexOutput {
     return out;
 }
 
+// Glow of a hot surface; `t` is thousands of kelvin. Color follows Planck's law at 610, 550 and
+// 465 nm. Brightness spans far more than a screen can show, so it is compressed, keeping the
+// first dull red near 800 K where people first see it.
+fn incandescence(t: f32) -> vec3<f32> {
+    if (t < 0.75) {
+        return vec3<f32>(0.0);
+    }
+    let red = exp(-23.587 * (1.0 / t - 1.0 / 1.5) * 0.36);
+    let green = 1.678 * exp(-2.573 / t);
+    let blue = 3.886 * exp(-7.355 / t);
+    return vec3<f32>(1.0, green, blue) * red * 5.0 * smoothstep(0.75, 0.95, t);
+}
+
 // --- Cook-Torrance GGX Microfacet Helpers ---
 
 fn distribution_ggx(ndoth: f32, roughness: f32) -> f32 {
@@ -523,6 +536,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let irr = sample_studio_ibl(n_geom, 0.92);
         let refl = sample_studio_ibl(reflect(-v, n_geom), roughness);
         lit += (kd_ibl * albedo * irr + refl * f_ibl) * hemi_ao;
+        if (shader_mode == 7u) {
+            lit += incandescence(in.uv.x);
+        }
     }
 
     // 3. ACES Filmic Tone Mapping (linear output to sRGB swapchain).

@@ -1,0 +1,8 @@
+[package]
+name = "ab_physics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ab_math.workspace = true

@@ -72,6 +72,8 @@ pub enum ShaderMode {
     DebugOverlay = 5,
     /// Same coloring, but hidden behind nearer surfaces like any solid object.
     DebugSolid = 6,
+    /// Standard surface that glows by temperature: `uv.x` is thousands of kelvin.
+    HotMetal = 7,
 }
 
 /// Physically-based material parameters for human skin, eyes, hair, and standard props/clothing.
@@ -163,6 +165,16 @@ impl HumanMaterial {
         Self {
             shader_mode: ShaderMode::DebugSolid,
             ..Self::standard([1.0; 4])
+        }
+    }
+
+    /// Bare metal. Vertices carry their temperature, see [`ShaderMode::HotMetal`].
+    pub fn metal(color: [f32; 3], roughness: f32) -> Self {
+        Self {
+            roughness,
+            metallic: 1.0,
+            shader_mode: ShaderMode::HotMetal,
+            ..Self::standard([color[0], color[1], color[2], 1.0])
         }
     }
 

@@ -26,6 +26,8 @@ pub enum KeyCode {
     Key1,
     Key2,
     Key3,
+    Key4,
+    Key5,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
