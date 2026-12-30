@@ -14,7 +14,8 @@ use ab_math::Vec3;
 
 use crate::morph::MorphTarget;
 
-/// The golden ratio.
+/// The golden ratio. (The standard library's constant needs a very recent compiler.)
+#[allow(clippy::approx_constant)]
 pub const PHI: f32 = 1.618_034;
 
 /// Anatomical points of a head in its rest pose (`+Y` up, `+Z` out of the face).

@@ -35,6 +35,8 @@ pub struct LoadedMesh {
     pub indices: Vec<u32>,
     pub morph_targets: Vec<MorphTargetDelta>,
     pub material_index: Option<usize>,
+    /// Index into [`LoadedGltfScene::skeletons`] when a node applies a skin to this mesh.
+    pub skin: Option<usize>,
     pub bounds: Aabb,
 }
 
@@ -59,12 +61,19 @@ pub struct LoadedJoint {
     pub parent: Option<usize>,
     pub inverse_bind_matrix: Mat4,
     pub rest_transform: Transform,
+    /// glTF node index, shared by every skeleton that uses the same bone.
+    pub node: usize,
 }
 
 /// Loaded skeleton containing a flat list of joints with parent indices.
+///
+/// The first `skin_joint_count` joints are the ones vertices refer to. They are followed by the
+/// plain nodes above or between them (armature roots, axis conversions), whose transforms are
+/// needed to place the skin correctly.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoadedSkeleton {
     pub name: String,
+    pub skin_joint_count: usize,
     pub joints: Vec<LoadedJoint>,
 }
 
@@ -72,6 +81,8 @@ pub struct LoadedSkeleton {
 #[derive(Debug, Clone, PartialEq)]
 pub struct KeyframeTrackData {
     pub target_joint: usize,
+    /// glTF node index of the target; unambiguous when a file has several skeletons.
+    pub target_node: usize,
     pub times: Vec<f32>,
     pub translations: Option<Vec<Vec3>>,
     pub rotations: Option<Vec<Quat>>,
@@ -149,6 +160,13 @@ pub fn load_glb_bytes(bytes: &[u8]) -> Result<LoadedGltfScene, AssetError> {
         .enumerate()
         .map(|(idx, img)| gltf_image_to_texture_data(img, srgb_image_indices.contains(&idx)))
         .collect();
+
+    let mut mesh_skins = HashMap::new();
+    for node in document.nodes() {
+        if let (Some(mesh), Some(skin)) = (node.mesh(), node.skin()) {
+            mesh_skins.entry(mesh.index()).or_insert(skin.index());
+        }
+    }
 
     let mut meshes = Vec::new();
     for (mesh_idx, mesh) in document.meshes().enumerate() {
@@ -281,6 +299,7 @@ pub fn load_glb_bytes(bytes: &[u8]) -> Result<LoadedGltfScene, AssetError> {
                 indices,
                 morph_targets,
                 material_index: primitive.material().index(),
+                skin: mesh_skins.get(&mesh_idx).copied(),
                 bounds: Aabb { min, max },
             });
         }
@@ -296,7 +315,19 @@ pub fn load_glb_bytes(bytes: &[u8]) -> Result<LoadedGltfScene, AssetError> {
     let mut node_to_joint = HashMap::new();
     let mut skeletons = Vec::new();
     for (skin_idx, skin) in document.skins().enumerate() {
-        let joint_nodes: Vec<_> = skin.joints().collect();
+        let mut joint_nodes: Vec<_> = skin.joints().collect();
+        let skin_joint_count = joint_nodes.len();
+        // Append every ancestor that is not a joint itself.
+        let mut known: HashSet<usize> = joint_nodes.iter().map(|n| n.index()).collect();
+        for i in 0..skin_joint_count {
+            let mut cursor = joint_nodes[i].index();
+            while let Some(&parent) = node_parent.get(&cursor) {
+                if known.insert(parent) {
+                    joint_nodes.extend(document.nodes().nth(parent));
+                }
+                cursor = parent;
+            }
+        }
         let mut skin_node_to_joint = HashMap::with_capacity(joint_nodes.len());
         for (joint_idx, node) in joint_nodes.iter().enumerate() {
             skin_node_to_joint.insert(node.index(), joint_idx);
@@ -311,15 +342,10 @@ pub fn load_glb_bytes(bytes: &[u8]) -> Result<LoadedGltfScene, AssetError> {
 
         let mut joints = Vec::with_capacity(joint_nodes.len());
         for (joint_idx, node) in joint_nodes.iter().enumerate() {
-            let mut parent = None;
-            let mut cursor = node_parent.get(&node.index());
-            while let Some(&parent_node_idx) = cursor {
-                if let Some(&parent_joint_idx) = skin_node_to_joint.get(&parent_node_idx) {
-                    parent = Some(parent_joint_idx);
-                    break;
-                }
-                cursor = node_parent.get(&parent_node_idx);
-            }
+            let parent = node_parent
+                .get(&node.index())
+                .and_then(|p| skin_node_to_joint.get(p))
+                .copied();
 
             let (t, r, s) = node.transform().decomposed();
             let rest_transform = Transform {
@@ -343,6 +369,7 @@ pub fn load_glb_bytes(bytes: &[u8]) -> Result<LoadedGltfScene, AssetError> {
                 parent,
                 inverse_bind_matrix,
                 rest_transform,
+                node: node.index(),
             });
         }
 
@@ -350,7 +377,11 @@ pub fn load_glb_bytes(bytes: &[u8]) -> Result<LoadedGltfScene, AssetError> {
             .name()
             .map(str::to_string)
             .unwrap_or_else(|| format!("skeleton_{skin_idx}"));
-        skeletons.push(LoadedSkeleton { name, joints });
+        skeletons.push(LoadedSkeleton {
+            name,
+            skin_joint_count,
+            joints,
+        });
     }
 
     let mut animations = Vec::new();
@@ -379,12 +410,17 @@ pub fn load_glb_bytes(bytes: &[u8]) -> Result<LoadedGltfScene, AssetError> {
             let Some(outputs) = reader.read_outputs() else {
                 continue;
             };
+            // Cubic splines store (in-tangent, value, out-tangent) per key; keep the values.
+            let (skip, step) = match channel.sampler().interpolation() {
+                gltf::animation::Interpolation::CubicSpline => (1, 3),
+                _ => (0, 1),
+            };
 
             match outputs {
                 ReadOutputs::Translations(iter) => {
-                    let values: Vec<Vec3> = iter.map(Vec3::from_array).collect();
+                    let values: Vec<Vec3> = iter.skip(skip).step_by(step).map(Vec3::from_array).collect();
                     if let Some(existing) = tracks.iter_mut().find(|track| {
-                        track.target_joint == target_joint
+                        track.target_node == target_node_idx
                             && track.translations.is_none()
                             && track.times == times
                     }) {
@@ -392,6 +428,7 @@ pub fn load_glb_bytes(bytes: &[u8]) -> Result<LoadedGltfScene, AssetError> {
                     } else {
                         tracks.push(KeyframeTrackData {
                             target_joint,
+                            target_node: target_node_idx,
                             times,
                             translations: Some(values),
                             rotations: None,
@@ -402,10 +439,12 @@ pub fn load_glb_bytes(bytes: &[u8]) -> Result<LoadedGltfScene, AssetError> {
                 ReadOutputs::Rotations(rotations) => {
                     let values: Vec<Quat> = rotations
                         .into_f32()
+                        .skip(skip)
+                        .step_by(step)
                         .map(|[x, y, z, w]| Quat::from_xyzw(x, y, z, w).normalize())
                         .collect();
                     if let Some(existing) = tracks.iter_mut().find(|track| {
-                        track.target_joint == target_joint
+                        track.target_node == target_node_idx
                             && track.rotations.is_none()
                             && track.times == times
                     }) {
@@ -413,6 +452,7 @@ pub fn load_glb_bytes(bytes: &[u8]) -> Result<LoadedGltfScene, AssetError> {
                     } else {
                         tracks.push(KeyframeTrackData {
                             target_joint,
+                            target_node: target_node_idx,
                             times,
                             translations: None,
                             rotations: Some(values),
@@ -421,9 +461,9 @@ pub fn load_glb_bytes(bytes: &[u8]) -> Result<LoadedGltfScene, AssetError> {
                     }
                 }
                 ReadOutputs::Scales(iter) => {
-                    let values: Vec<Vec3> = iter.map(Vec3::from_array).collect();
+                    let values: Vec<Vec3> = iter.skip(skip).step_by(step).map(Vec3::from_array).collect();
                     if let Some(existing) = tracks.iter_mut().find(|track| {
-                        track.target_joint == target_joint
+                        track.target_node == target_node_idx
                             && track.scales.is_none()
                             && track.times == times
                     }) {
@@ -431,6 +471,7 @@ pub fn load_glb_bytes(bytes: &[u8]) -> Result<LoadedGltfScene, AssetError> {
                     } else {
                         tracks.push(KeyframeTrackData {
                             target_joint,
+                            target_node: target_node_idx,
                             times,
                             translations: None,
                             rotations: None,

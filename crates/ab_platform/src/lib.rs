@@ -416,6 +416,7 @@ fn map_key(code: WinitKey) -> Option<KeyCode> {
         WinitKey::KeyE => Some(KeyCode::E),
         WinitKey::KeyR => Some(KeyCode::R),
         WinitKey::KeyP => Some(KeyCode::P),
+        WinitKey::KeyB => Some(KeyCode::B),
         WinitKey::ArrowUp => Some(KeyCode::Up),
         WinitKey::ArrowDown => Some(KeyCode::Down),
         WinitKey::ArrowLeft => Some(KeyCode::Left),

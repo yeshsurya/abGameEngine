@@ -10,10 +10,15 @@ pub use ab_platform as platform;
 pub use ab_render as render;
 pub use log;
 
+pub mod character;
+
 pub mod prelude {
+    pub use crate::character::{skeleton_debug_mesh, Character};
     pub use ab_animation::{
-        AnimationClip, AnimationPlayer, FacialExpression, FacialRig, FaceLandmarks, Joint,
-        LandmarkWarp, MorphTarget, Pose, ProportionStandard, Skeleton,
+        AnimationClip, AnimationPlayer, BodyProfile, FacialExpression, FacialRig, FaceLandmarks, HumanBone,
+        Humanoid, Joint, JointAngles, JointLimits,
+        LandmarkWarp, MorphTarget, Pose, ProportionStandard, Side, Skeleton,
+        WalkCycle,
     };
     pub use ab_assets::{AssetError, AssetSource, LoadedGltfScene, MemoryAssetSource};
     pub use ab_ecs::{Entity, Material, MeshId, Node, Scene};

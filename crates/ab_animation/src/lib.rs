@@ -2,11 +2,17 @@
 //! physiological look-at, and FACS/ARKit-style facial blendshapes for `abGameEngine`.
 
 pub mod clip;
+pub mod gait;
+pub mod humanoid;
 pub mod morph;
 pub mod proportions;
 pub mod skeleton;
 
 pub use clip::{AnimationClip, AnimationPlayer, JointTrack, MorphTrack};
+pub use gait::WalkCycle;
+pub use humanoid::{
+    finger_joint, BodyProfile, HumanBone, Humanoid, JointAngles, JointLimits, Segment, Side,
+};
 pub use morph::{apply_morphs, FacialExpression, FacialRig, MorphTarget};
 pub use proportions::{FaceLandmarks, LandmarkWarp, ProportionStandard, RatioCheck, PHI};
 pub use skeleton::{

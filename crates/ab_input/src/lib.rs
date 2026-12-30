@@ -13,6 +13,7 @@ pub enum KeyCode {
     E,
     R,
     P,
+    B,
     Up,
     Down,
     Left,

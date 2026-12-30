@@ -67,6 +67,9 @@ pub enum ShaderMode {
     HumanHair = 3,
     /// Camera-facing strand geometry built with [`crate::hair::append_strand`].
     HairStrands = 4,
+    /// Shaded by view angle and drawn over everything, for skeletons and other debug shapes.
+    /// `tangent.xyz` is the vertex color.
+    DebugOverlay = 5,
 }
 
 /// Physically-based material parameters for human skin, eyes, hair, and standard props/clothing.
@@ -142,6 +145,14 @@ impl HumanMaterial {
             roughness: 0.34,
             shader_mode: ShaderMode::HairStrands,
             ..Self::hair()
+        }
+    }
+
+    /// See [`ShaderMode::DebugOverlay`]. The color comes from the vertices.
+    pub fn debug_overlay() -> Self {
+        Self {
+            shader_mode: ShaderMode::DebugOverlay,
+            ..Self::standard([1.0; 4])
         }
     }
 
@@ -379,6 +390,7 @@ pub struct HumanPbrPipeline {
     scene_pipeline: wgpu::RenderPipeline,
     hair_shadow_pipeline: wgpu::RenderPipeline,
     hair_scene_pipeline: wgpu::RenderPipeline,
+    overlay_pipeline: wgpu::RenderPipeline,
 
     _shadow_texture: wgpu::Texture,
     shadow_view: wgpu::TextureView,
@@ -700,7 +712,8 @@ impl HumanPbrPipeline {
             source: wgpu::ShaderSource::Wgsl(
                 concat!(
                     include_str!("shaders/human_pbr.wgsl"),
-                    include_str!("shaders/hair_strands.wgsl")
+                    include_str!("shaders/hair_strands.wgsl"),
+                    include_str!("shaders/debug_overlay.wgsl")
                 )
                 .into(),
             ),
@@ -713,7 +726,7 @@ impl HumanPbrPipeline {
                 push_constant_ranges: &[],
             });
 
-        let make_scene_pipeline = |label, vs, fs, cull_mode, blend, alpha_to_coverage_enabled| {
+        let make_scene_pipeline = |label, vs, fs, cull_mode, blend, alpha_to_coverage_enabled, depth_compare| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
             layout: Some(&scene_pipeline_layout),
@@ -745,7 +758,7 @@ impl HumanPbrPipeline {
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: depth_format,
                 depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::Less,
+                depth_compare,
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
@@ -765,6 +778,7 @@ impl HumanPbrPipeline {
             Some(wgpu::Face::Back),
             Some(wgpu::BlendState::ALPHA_BLENDING),
             false,
+            wgpu::CompareFunction::Less,
         );
         // Alpha-to-coverage gives order-independent soft strands without sorting.
         let hair_scene_pipeline = make_scene_pipeline(
@@ -774,6 +788,16 @@ impl HumanPbrPipeline {
             None,
             None,
             sample_count > 1,
+            wgpu::CompareFunction::Less,
+        );
+        let overlay_pipeline = make_scene_pipeline(
+            "debug_overlay_pipeline",
+            "vs_overlay",
+            "fs_overlay",
+            Some(wgpu::Face::Back),
+            None,
+            false,
+            wgpu::CompareFunction::Always,
         );
 
         Self {
@@ -781,6 +805,7 @@ impl HumanPbrPipeline {
             scene_pipeline,
             hair_shadow_pipeline,
             hair_scene_pipeline,
+            overlay_pipeline,
             _shadow_texture: shadow_texture,
             shadow_view,
             shadow_light_vp_buffer,
@@ -954,6 +979,7 @@ impl HumanPbrPipeline {
             // Strands are stored in random order, so half of them is an even subset. They are
             // drawn at double width, which keeps the volume's density for half the cost.
             let (pipeline, num_indices) = match draw.material.shader_mode {
+                ShaderMode::DebugOverlay => continue,
                 ShaderMode::HairStrands => (
                     &self.hair_shadow_pipeline,
                     (mesh.num_indices / 2).next_multiple_of(6),
@@ -988,6 +1014,7 @@ impl HumanPbrPipeline {
             }
             pass.set_pipeline(match draw.material.shader_mode {
                 ShaderMode::HairStrands => &self.hair_scene_pipeline,
+                ShaderMode::DebugOverlay => &self.overlay_pipeline,
                 _ => &self.scene_pipeline,
             });
             pass.set_bind_group(1, &slot.bind_group, &[]);
