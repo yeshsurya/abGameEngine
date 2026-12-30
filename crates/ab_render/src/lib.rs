@@ -109,9 +109,11 @@ impl Renderer {
         log::info!("ab_render adapter: {:?}", adapter.get_info());
 
         #[cfg(target_arch = "wasm32")]
-        let required_limits = wgpu::Limits::downlevel_webgl2_defaults();
+        let required_limits =
+            wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits());
         #[cfg(not(target_arch = "wasm32"))]
-        let required_limits = wgpu::Limits::downlevel_defaults();
+        let required_limits =
+            wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
 
         let (device, queue) = adapter
             .request_device(
@@ -125,6 +127,10 @@ impl Renderer {
             )
             .await
             .map_err(|e| format!("Failed to request GPU device: {e}"))?;
+
+        let max_dim = device.limits().max_texture_dimension_2d.max(1);
+        let width = width.clamp(1, max_dim);
+        let height = height.clamp(1, max_dim);
 
         let caps = surface.get_capabilities(&adapter);
         let format = caps
@@ -305,6 +311,9 @@ impl Renderer {
         if width == 0 || height == 0 {
             return;
         }
+        let max_dim = self.device.limits().max_texture_dimension_2d.max(1);
+        let width = width.min(max_dim);
+        let height = height.min(max_dim);
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
