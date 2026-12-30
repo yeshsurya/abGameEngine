@@ -20,15 +20,18 @@ A lightweight, cross-platform **3D code-first game engine** written in Rust (`wg
   - **Level 1 (`BallisticSystem`)**: Gravity, drag, wind/attractor/vortex fields, emitters, lifetime curves, and Plane/AABB/Sphere collisions with bounce & friction
   - **Level 2 (`PbdSystem`)**: 3D Spatial Hash particle-to-particle collisions (granular ball pits) + XPBD constraints (ropes, cloth, squishy 3D soft-bodies)
   - **Level 3 (`SphFluidSystem`)**: Real-time 3D SPH fluid simulation (Poly6 density, Spiky pressure gradient, Viscosity Laplacian)
-- `crates/ab_physics` — Rigid bodies and deformable metal:
+- `crates/ab_physics` — Rigid bodies, deformable metal and water:
   - `RigidWorld` — boxes, spheres, capsules and convex hulls with real densities that stack, slide, roll and bounce
   - `MetalFrame` — bars, tubes, I-beams, welded frames and sheets that flex, stay bent past the yield strength, harden, tear or shatter, conduct heat, expand, soften, glow and melt
   - `material` — measured data for mild steel, 4340 alloy steel, 2024 aluminum, copper and gray cast iron (Johnson-Cook strength and fracture)
-  - `MetalWorld` — both together, with contact between them
+  - `Water` — incompressible water in tanks (APIC particles on a grid): it splashes, sloshes and keeps its volume, and its pressure is solved together with rigid bodies, so they float, sink, tip and get swept away by their real weight
+  - `Sea` — open sea with waves set by wind speed (Pierson-Moskowitz spectrum) and floating bodies; bodies leave no wake
+  - `PhysicsWorld` (also `MetalWorld`) — all of it together. Metal frames do not feel water yet
 - `crates/ab_render` — `wgpu` 3D renderer with instanced lit pipeline + **Human PBR Pipeline** (Cook-Torrance GGX, 4-bone GPU skinning, 2048x2048 PCF soft shadows, Pre-Integrated Skin SSS LUT, procedural pore micro-normals, parallax wet-cornea eye shader, strand hair with Marschner R/TT/TRT fiber scattering and volumetric self-shadowing, 4x MSAA with alpha-to-coverage, studio IBL, and ACES tone mapping)
 - `crates/ab_platform` — Cross-platform app lifecycle and fixed-timestep game loop
 - `crates/ab_engine` — Public SDK facade (`use ab_engine::prelude::*;`)
   - `metal_mesh` and `shape_mesh` draw metal frames and rigid shapes; `HumanMaterial::metal` makes them glow by temperature
+  - `water_mesh` and `sea_mesh` draw water surfaces with `HumanMaterial::water` (Fresnel reflection, tint by depth, foam); submit them last
   - `Character::from_gltf` turns a rigged `.glb` of any joint count into a playable skeleton, clips and render parts; `skeleton_debug_mesh` draws the bones and `muscle_mesh` the muscles, colored by activation and bulging as they shorten
 - `crates/ab_cli` — Developer CLI (`ab doctor`, `ab new`, `ab run desktop`, `ab dev web`, `ab build android`)
 - `games/hello_3d` — Playable 3D starter demo
@@ -36,6 +39,7 @@ A lightweight, cross-platform **3D code-first game engine** written in Rust (`wg
 - `games/human_showcase` — Interactive 3D digital human bust demonstrating Skin SSS, multi-layer eyes, 15,000-strand hair driven by XPBD chains, strand brows and lashes, GPU skinning, FACS facial expressions, and 3 studio lighting rigs
 - `games/human_body` — Full-body mannequin on the anatomical skeleton: walking, joint range-of-motion sweeps, three builds, bone and muscle views, muscle-driven and limp physics, and a viewer for your own rigged `.glb`
 - `games/metal_lab` — Five metal scenes: bars hit by rollers, a dented sheet, a pyramid of blocks, a forge with torch and press, and a crash frame hitting a wall
+- `games/water_lab` — Four water scenes: a dam breaking onto crates, a pool of floating and sinking things, a hose filling a tank, and a boat at sea
 - `templates/web` — Responsive WebAssembly HTML/CSS shell
 - `templates/android` — Android Studio Gradle template
 
@@ -61,6 +65,9 @@ cargo run -p human_body --release -- path/to/character.glb
 # Run the metal physics lab (1-5 scene, Space act, Q metal, E torch, R restart)
 cargo run -p ab_cli -- run --game metal_lab --release
 
+# Run the water physics lab (1-4 scene, Space act, W/S wind at sea, R restart)
+cargo run -p ab_cli -- run --game water_lab --release
+
 # Render the showcase to a PNG without opening a window (args: file yaw pitch distance lighting)
 cargo run --release -p human_showcase --example capture -- shot.png 0.6 0.1 1.2 golden
 
@@ -76,3 +83,6 @@ cargo run -p ab_cli -- build android --game hello_3d
 Measurements come from published studies, named at the top of each source file (`humanoid.rs`, `composition.rs`, `muscle.rs`, `ragdoll.rs`, `proportions.rs`, `material.rs`); values without one are marked as estimates there.
 
 Muscle parameters and attachment paths in `crates/ab_animation/src/muscle_data.rs` are adapted from two [OpenSim](https://github.com/opensim-org/opensim-models) models, *Gait2392* (Delp, Loan, Hoy, Zajac, Topp, Rosen, Thelen, Anderson, Seth) and *Arm26* (Reinbolt, Seth, Habib, Hamner, after Holzbaur, Murray & Delp), both licensed [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/). Keep this credit when you ship a game that uses them.
+- Water at 20 °C (998.2 kg/m³) and sea waves: Pierson & Moskowitz (1964) spectrum for a fully developed sea
+- Water solver: Jiang et al. (2015) affine particle-in-cell; Batty, Bertails & Bridson (2007) for coupling with solids. Tests compare it with Martin & Moyce's (1952) dam-break measurements (within 13 %), hydrostatic pressure, and the theoretical period of sloshing
+- Estimates, not measurements: drag and wave damping of bodies at sea, the color and murkiness of water, and the densities of the demo's objects

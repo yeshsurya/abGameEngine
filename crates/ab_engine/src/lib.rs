@@ -13,10 +13,12 @@ pub use log;
 
 pub mod character;
 pub mod metal;
+pub mod water;
 
 pub mod prelude {
     pub use crate::character::{muscle_mesh, skeleton_debug_mesh, Character};
     pub use crate::metal::{metal_mesh, shape_mesh};
+    pub use crate::water::{sea_mesh, water_mesh};
     pub use ab_animation::{
         AnimationClip, AnimationPlayer, BmiClass, BodyComposition, BodyProfile, Drive, FacialExpression, FacialRig, FaceLandmarks, HumanBone,
         Humanoid, Joint, JointAngles, JointLimits,
@@ -32,7 +34,9 @@ pub mod prelude {
         ParticleEmitter, PbdParticle, PbdSystem, SpatialHashGrid, SphConfig, SphFluidSystem,
         SphParticle,
     };
-    pub use ab_physics::{ConvexHull, Metal, MetalFrame, MetalWorld, RigidBody, RigidWorld, Section, Shape};
+    pub use ab_physics::{
+        ConvexHull, Metal, MetalFrame, MetalWorld, PhysicsWorld, RigidBody, RigidWorld, Sea, Section, Shape, Water,
+    };
     pub use ab_platform::{AppConfig, AppContext, Game};
 
     #[cfg(not(target_os = "android"))]

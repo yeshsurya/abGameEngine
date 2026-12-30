@@ -474,6 +474,10 @@ impl Renderer {
         self.human_pbr.upload_mesh(&self.device, data)
     }
 
+    pub fn replace_human_mesh(&mut self, mesh_id: usize, data: &HumanMeshData) {
+        self.human_pbr.replace_mesh(&self.device, &self.queue, mesh_id, data);
+    }
+
     pub fn update_human_mesh_vertices(&mut self, mesh_id: usize, vertices: &[SkinnedVertex]) {
         self.human_pbr
             .update_mesh_vertices(&self.queue, mesh_id, vertices);

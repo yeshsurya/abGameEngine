@@ -53,6 +53,7 @@ pub struct AppContext {
     human_meshes: Vec<HumanMeshData>,
     uploaded_human_meshes: usize,
     pending_human_vertex_updates: Vec<(usize, Vec<SkinnedVertex>)>,
+    replaced_human_meshes: Vec<usize>,
     human_draws: Vec<HumanDrawCall>,
     human_light_rig: HumanLightRig,
 }
@@ -72,6 +73,7 @@ impl AppContext {
             human_meshes: Vec::new(),
             uploaded_human_meshes: 0,
             pending_human_vertex_updates: Vec::new(),
+            replaced_human_meshes: Vec::new(),
             human_draws: Vec::new(),
             human_light_rig: HumanLightRig::studio_portrait(),
         }
@@ -82,6 +84,16 @@ impl AppContext {
         let id = self.human_meshes.len();
         self.human_meshes.push(data.clone());
         id
+    }
+
+    /// Swaps a mesh for another of any size (e.g. the surface of splashing water).
+    pub fn replace_human_mesh(&mut self, mesh_id: usize, data: HumanMeshData) {
+        let Some(slot) = self.human_meshes.get_mut(mesh_id) else { return };
+        *slot = data;
+        self.pending_human_vertex_updates.retain(|(id, _)| *id != mesh_id);
+        if !self.replaced_human_meshes.contains(&mesh_id) {
+            self.replaced_human_meshes.push(mesh_id);
+        }
     }
 
     /// Queues a dynamic vertex buffer update (e.g., live FACS facial blendshape morphing).
@@ -179,6 +191,9 @@ impl<G: Game> AppRunner<G> {
                 let data = &self.ctx.human_meshes[self.ctx.uploaded_human_meshes];
                 renderer.upload_human_mesh(data);
                 self.ctx.uploaded_human_meshes += 1;
+            }
+            for mesh_id in self.ctx.replaced_human_meshes.drain(..) {
+                renderer.replace_human_mesh(mesh_id, &self.ctx.human_meshes[mesh_id]);
             }
             for (mesh_id, verts) in self.ctx.pending_human_vertex_updates.drain(..) {
                 if mesh_id < self.ctx.uploaded_human_meshes {

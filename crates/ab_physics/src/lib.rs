@@ -3,7 +3,9 @@
 //! - [`material`]: measured properties of real metals.
 //! - [`rigid`]: boxes, spheres, capsules and convex hulls that collide, stack, slide and roll.
 //! - [`metal`]: bars, tubes, frames and sheets that flex, stay bent and break.
-//! - [`MetalWorld`]: all of it together, with contact between the two.
+//! - [`water`]: tanks and pools of real water that splash, slosh and push things around.
+//! - [`sea`]: open sea with wind waves that things float on.
+//! - [`PhysicsWorld`]: all of it together.
 //!
 //! Units are meters, kilograms, seconds, newtons and kelvin. `+Y` is up.
 //!
@@ -13,9 +15,13 @@
 pub mod material;
 pub mod metal;
 pub mod rigid;
+pub mod sea;
+pub mod water;
 pub mod world;
 
 pub use material::{Metal, ROOM_TEMPERATURE};
 pub use metal::{MetalFrame, Section};
 pub use rigid::{ConvexHull, RigidBody, RigidWorld, Shape};
-pub use world::MetalWorld;
+pub use sea::Sea;
+pub use water::Water;
+pub use world::{MetalWorld, PhysicsWorld};

@@ -1,19 +1,37 @@
-//! Rigid bodies and deformable metal in one scene.
+//! Rigid bodies, deformable metal and water in one scene.
+
+use ab_math::DVec3;
 
 use crate::metal::MetalFrame;
 use crate::rigid::{RigidBody, RigidWorld};
+use crate::sea::Sea;
+use crate::water::{Push, Water};
 
-/// Everything that moves, collides and bends.
+/// Everything that moves, collides, bends and flows.
 #[derive(Clone, Debug, Default)]
-pub struct MetalWorld {
+pub struct PhysicsWorld {
     pub rigid: RigidWorld,
     pub frames: Vec<MetalFrame>,
+    /// Tanks and pools. Rigid bodies float in them; metal frames do not feel water yet.
+    pub waters: Vec<Water>,
+    pub sea: Option<Sea>,
+    pushes: Vec<Push>,
 }
+
+/// Name from before the engine had water.
+pub type MetalWorld = PhysicsWorld;
 
 /// Steps per second. Fast enough that a blow is spread over several steps.
 const RATE: f64 = 480.0;
 
-impl MetalWorld {
+impl PhysicsWorld {
+    /// Empty scene on open sea, without a floor.
+    pub fn with_sea(sea: Sea) -> Self {
+        let mut world = Self { sea: Some(sea), ..Default::default() };
+        world.rigid.floor = false;
+        world
+    }
+
     pub fn add_body(&mut self, body: RigidBody) -> usize {
         self.rigid.add(body)
     }
@@ -23,17 +41,76 @@ impl MetalWorld {
         self.frames.len() - 1
     }
 
+    pub fn add_water(&mut self, water: Water) -> usize {
+        self.waters.push(water);
+        self.waters.len() - 1
+    }
+
+    /// Force of water in tanks on a body in the last step, N.
+    pub fn push_on(&self, body: usize) -> DVec3 {
+        self.pushes.get(body).map_or(DVec3::ZERO, |p| p.force)
+    }
+
     /// Advances by `dt` seconds. Long frames slow the scene down instead of overloading it.
     pub fn step(&mut self, dt: f64) {
         let dt = dt.min(1.0 / 30.0);
-        let n = (dt * RATE - 1e-9).ceil().max(1.0) as usize;
-        let h = dt / n as f64;
+        // Water moves in fewer, larger steps than solids.
+        let parts = self.waters.iter().map(|w| w.steps_for(dt)).max().unwrap_or(1);
+        let n = ((dt * RATE / parts as f64 - 1e-9).ceil().max(1.0)) as usize;
+        let h = dt / (n * parts) as f64;
         let floor = self.rigid.floor.then_some(self.rigid.floor_friction);
-        for _ in 0..n {
-            for frame in &mut self.frames {
-                frame.substep(h, &mut self.rigid.bodies, floor);
-            }
-            self.rigid.substep(h);
+        let part = dt / parts as f64;
+        if !self.waters.is_empty() {
+            let falling = Push { other: (self.rigid.gravity, DVec3::ZERO), ..Default::default() };
+            self.pushes.resize(self.rigid.bodies.len(), falling);
         }
+        for _ in 0..parts {
+            let before = self.press(part);
+            for k in 0..n {
+                for (b, push) in self.rigid.bodies.iter_mut().zip(&self.pushes) {
+                    if !b.is_asleep() && !b.is_fixed() {
+                        let (v, w) = b.response(push.force * h, push.twist * h);
+                        b.velocity += v;
+                        b.spin += w;
+                    }
+                }
+                for frame in &mut self.frames {
+                    frame.substep(h, &mut self.rigid.bodies, floor);
+                }
+                if let Some(sea) = &mut self.sea {
+                    sea.carry(h, k % 4 == 0, &mut self.rigid.bodies);
+                }
+                self.rigid.substep(h);
+            }
+            for water in &mut self.waters {
+                water.flow(part as f32, &self.rigid.bodies);
+            }
+            // What other things did to each body in this step is the best guess for the next. A blow
+            // is over by then, so only gravity counts after one.
+            let most = 3.0 * self.rigid.gravity.length();
+            for ((b, push), (v, w)) in self.rigid.bodies.iter().zip(&mut self.pushes).zip(before) {
+                let (dv, dw) = b.response(push.force, push.twist);
+                let other = ((b.velocity - v) / part - dv, (b.spin - w) / part - dw);
+                let steady = other.0.length() < most && other.1.length() * b.reach() < most;
+                push.other = if steady { other } else { (self.rigid.gravity, DVec3::ZERO) };
+            }
+        }
+    }
+
+    /// Finds how water pushes each body for the next `dt` seconds. Returns their speed and spin.
+    fn press(&mut self, dt: f64) -> Vec<(DVec3, DVec3)> {
+        let old: Vec<DVec3> = self.pushes.iter().map(|p| p.force).collect();
+        for p in &mut self.pushes {
+            (p.force, p.twist) = (DVec3::ZERO, DVec3::ZERO);
+        }
+        for water in &mut self.waters {
+            water.press_on(dt as f32, &self.rigid.bodies, &mut self.pushes);
+        }
+        for ((b, p), old) in self.rigid.bodies.iter_mut().zip(&self.pushes).zip(old) {
+            if b.is_asleep() && (p.force - old).length() > 0.05 * b.mass * self.rigid.gravity.length() {
+                b.wake();
+            }
+        }
+        self.rigid.bodies.iter().map(|b| (b.velocity, b.spin)).collect()
     }
 }

@@ -74,6 +74,9 @@ pub enum ShaderMode {
     DebugSolid = 6,
     /// Standard surface that glows by temperature: `uv.x` is thousands of kelvin.
     HotMetal = 7,
+    /// Clear water, drawn over what lies behind it, so submit it last. `uv.x` is how far the view
+    /// passes through the water, m, and `uv.y` the share of foam.
+    Water = 8,
 }
 
 /// Physically-based material parameters for human skin, eyes, hair, and standard props/clothing.
@@ -175,6 +178,22 @@ impl HumanMaterial {
             metallic: 1.0,
             shader_mode: ShaderMode::HotMetal,
             ..Self::standard([color[0], color[1], color[2], 1.0])
+        }
+    }
+
+    /// Water, see [`ShaderMode::Water`]. `color` is what deep water looks like and `murk` how fast
+    /// it hides what is behind it, per meter. `ripples` adds waves too small for the mesh, moving
+    /// with `time`. Far water fades into the color `horizon` by `haze` per meter.
+    pub fn water(color: [f32; 3], murk: f32, ripples: f32, time: f32, horizon: [f32; 3], haze: f32) -> Self {
+        Self {
+            roughness: 0.06,
+            shader_mode: ShaderMode::Water,
+            sss_color: horizon,
+            pore_detail_scale: haze,
+            // Repeats before the numbers get too large for smooth motion.
+            ao_strength: time % 1000.0,
+            curvature_scale: ripples,
+            ..Self::standard([color[0], color[1], color[2], murk])
         }
     }
 
@@ -414,6 +433,7 @@ pub struct HumanPbrPipeline {
     hair_scene_pipeline: wgpu::RenderPipeline,
     overlay_pipeline: wgpu::RenderPipeline,
     solid_pipeline: wgpu::RenderPipeline,
+    water_pipeline: wgpu::RenderPipeline,
 
     _shadow_texture: wgpu::Texture,
     shadow_view: wgpu::TextureView,
@@ -736,7 +756,8 @@ impl HumanPbrPipeline {
                 concat!(
                     include_str!("shaders/human_pbr.wgsl"),
                     include_str!("shaders/hair_strands.wgsl"),
-                    include_str!("shaders/debug_overlay.wgsl")
+                    include_str!("shaders/debug_overlay.wgsl"),
+                    include_str!("shaders/water.wgsl")
                 )
                 .into(),
             ),
@@ -832,6 +853,16 @@ impl HumanPbrPipeline {
             wgpu::CompareFunction::Less,
         );
 
+        let water_pipeline = make_scene_pipeline(
+            "water_pipeline",
+            "vs_main",
+            "fs_water",
+            Some(wgpu::Face::Back),
+            Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            false,
+            wgpu::CompareFunction::Less,
+        );
+
         Self {
             shadow_pipeline,
             scene_pipeline,
@@ -839,6 +870,7 @@ impl HumanPbrPipeline {
             hair_scene_pipeline,
             overlay_pipeline,
             solid_pipeline,
+            water_pipeline,
             _shadow_texture: shadow_texture,
             shadow_view,
             shadow_light_vp_buffer,
@@ -864,7 +896,7 @@ impl HumanPbrPipeline {
         let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("human_mesh_index_buffer"),
             contents: bytemuck::cast_slice(&data.indices),
-            usage: wgpu::BufferUsages::INDEX,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
         });
 
         let id = self.meshes.len();
@@ -875,6 +907,32 @@ impl HumanPbrPipeline {
             num_indices: data.indices.len() as u32,
         });
         id
+    }
+
+    /// Swaps a mesh for another of any size, for surfaces that split and join, such as water.
+    pub fn replace_mesh(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mesh_id: usize, data: &HumanMeshData) {
+        let Some(mesh) = self.meshes.get_mut(mesh_id) else {
+            log::warn!("HumanPbrPipeline::replace_mesh: invalid mesh_id {mesh_id}");
+            return;
+        };
+        mesh.num_vertices = data.vertices.len();
+        mesh.num_indices = data.indices.len() as u32;
+        let fill = |buffer: &mut wgpu::Buffer, bytes: &[u8], usage: wgpu::BufferUsages| {
+            if bytes.len() as u64 > buffer.size() {
+                // Room to grow, so that this stays rare.
+                *buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("human_mesh_dynamic_buffer"),
+                    size: (bytes.len() as u64 * 3 / 2).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT),
+                    usage: usage | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+            }
+            if !bytes.is_empty() {
+                queue.write_buffer(buffer, 0, bytes);
+            }
+        };
+        fill(&mut mesh.vertex_buffer, bytemuck::cast_slice(&data.vertices), wgpu::BufferUsages::VERTEX);
+        fill(&mut mesh.index_buffer, bytemuck::cast_slice(&data.indices), wgpu::BufferUsages::INDEX);
     }
 
     /// Streams updated vertex positions/normals/tangents (e.g. facial blendshapes) into an existing mesh.
@@ -1012,7 +1070,7 @@ impl HumanPbrPipeline {
             // Strands are stored in random order, so half of them is an even subset. They are
             // drawn at double width, which keeps the volume's density for half the cost.
             let (pipeline, num_indices) = match draw.material.shader_mode {
-                ShaderMode::DebugOverlay => continue,
+                ShaderMode::DebugOverlay | ShaderMode::Water => continue,
                 ShaderMode::HairStrands => (
                     &self.hair_shadow_pipeline,
                     (mesh.num_indices / 2).next_multiple_of(6),
@@ -1049,6 +1107,7 @@ impl HumanPbrPipeline {
                 ShaderMode::HairStrands => &self.hair_scene_pipeline,
                 ShaderMode::DebugOverlay => &self.overlay_pipeline,
                 ShaderMode::DebugSolid => &self.solid_pipeline,
+                ShaderMode::Water => &self.water_pipeline,
                 _ => &self.scene_pipeline,
             });
             pass.set_bind_group(1, &slot.bind_group, &[]);

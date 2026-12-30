@@ -186,6 +186,10 @@ pub struct RigidBody {
     core: Core,
     /// Farthest point from the center.
     reach: f64,
+    /// Volume of the outer shape, m^3.
+    volume: f64,
+    /// Points spread evenly through the shape, in body axes; used for floating.
+    samples: Vec<DVec3>,
     resting: f64,
     asleep: bool,
 }
@@ -226,8 +230,11 @@ impl RigidBody {
             }
         };
         let mass = volume * metal.density;
+        let samples = spread(&core);
         Self {
             reach: core.hull.points.iter().map(|p| p.length()).fold(0.0, f64::max) + core.radius,
+            volume,
+            samples,
             shape,
             metal,
             position: position + rotation * offset,
@@ -241,6 +248,39 @@ impl RigidBody {
             resting: 0.0,
             asleep: false,
         }
+    }
+
+    /// Changes the average density, kg/m^3: for wood, ice, or hollow things such as barrels and
+    /// hulls. Friction and bounce stay those of the metal.
+    pub fn with_density(mut self, density: f64) -> Self {
+        let change = density * self.volume / self.mass;
+        self.mass *= change;
+        self.inv_mass /= change;
+        self.inv_inertia = self.inv_inertia * (1.0 / change);
+        self
+    }
+
+    /// Volume of the outer shape, m^3.
+    pub fn volume(&self) -> f64 {
+        self.volume
+    }
+
+    /// Smallest upright box around the body.
+    pub fn bounds(&self) -> (DVec3, DVec3) {
+        let r = DVec3::splat(self.core.radius);
+        self.core.hull.points.iter().fold((DVec3::INFINITY, DVec3::NEG_INFINITY), |(low, high), p| {
+            let p = self.position + self.rotation * *p;
+            (low.min(p - r), high.max(p + r))
+        })
+    }
+
+    pub(crate) fn samples(&self) -> &[DVec3] {
+        &self.samples
+    }
+
+    /// Change of velocity and spin caused by an impulse and a twist about the center.
+    pub(crate) fn response(&self, impulse: DVec3, twist: DVec3) -> (DVec3, DVec3) {
+        (impulse * self.inv_mass, self.turn(twist))
     }
 
     /// Makes the body immovable. Give it a velocity to drive it, like a press.
@@ -313,6 +353,30 @@ impl RigidBody {
             center: self.position,
         }
     }
+}
+
+/// Even grid of points inside a shape, at least one.
+fn spread(core: &Core) -> Vec<DVec3> {
+    const ACROSS: i32 = 6;
+    let r = DVec3::splat(core.radius);
+    let (low, high) = core
+        .hull
+        .points
+        .iter()
+        .fold((DVec3::INFINITY, DVec3::NEG_INFINITY), |(l, h), p| (l.min(*p - r), h.max(*p + r)));
+    let step = (high - low) / f64::from(ACROSS);
+    let mut out = Vec::new();
+    for i in 0..ACROSS * ACROSS * ACROSS {
+        let at = DVec3::new(f64::from(i % ACROSS), f64::from(i / ACROSS % ACROSS), f64::from(i / (ACROSS * ACROSS)));
+        let p = low + (at + 0.5) * step;
+        if distance_to_core(&core.hull, p).0 < core.radius {
+            out.push(p);
+        }
+    }
+    if out.is_empty() {
+        out.push(DVec3::ZERO);
+    }
+    out
 }
 
 struct Placed {
