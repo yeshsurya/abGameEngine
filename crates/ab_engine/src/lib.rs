@@ -13,11 +13,11 @@ pub use log;
 pub mod character;
 
 pub mod prelude {
-    pub use crate::character::{skeleton_debug_mesh, Character};
+    pub use crate::character::{muscle_mesh, skeleton_debug_mesh, Character};
     pub use ab_animation::{
-        AnimationClip, AnimationPlayer, BodyProfile, FacialExpression, FacialRig, FaceLandmarks, HumanBone,
+        AnimationClip, AnimationPlayer, BmiClass, BodyComposition, BodyProfile, Drive, FacialExpression, FacialRig, FaceLandmarks, HumanBone,
         Humanoid, Joint, JointAngles, JointLimits,
-        LandmarkWarp, MorphTarget, Pose, ProportionStandard, Side, Skeleton,
+        LandmarkWarp, MorphTarget, Musculature, Pose, ProportionStandard, Ragdoll, Side, Skeleton,
         WalkCycle,
     };
     pub use ab_assets::{AssetError, AssetSource, LoadedGltfScene, MemoryAssetSource};

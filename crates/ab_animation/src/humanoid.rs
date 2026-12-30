@@ -15,6 +15,7 @@
 
 use ab_math::{Mat4, Quat, Transform, Vec3};
 
+use crate::composition::{regional_fat, BodyComposition};
 use crate::skeleton::{Joint, Pose, Skeleton};
 
 /// Joints of [`Humanoid`] other than fingers; the discriminant is the joint index.
@@ -100,6 +101,8 @@ pub enum BodyProfile {
 /// Raw table values; lengths in mm for a body of `stature`, masses as fractions of body mass.
 struct ProfileData {
     stature: f32,
+    /// Mean mass in kg and age of the measured group.
+    sample: (f32, f32),
     /// Vertex to cervicale (C7).
     head_neck: f32,
     /// Cervicale to xiphoid, xiphoid to navel, navel to mid-hip.
@@ -149,6 +152,7 @@ struct LimitTable {
 
 const FEMALE: ProfileData = ProfileData {
     stature: 1735.0,
+    sample: (61.9, 19.0),
     head_neck: 243.7,
     trunk: [228.0, 205.3, 181.5],
     shoulder_to_hip: 497.9,
@@ -201,6 +205,7 @@ const FEMALE: ProfileData = ProfileData {
 #[allow(clippy::approx_constant)]
 const MALE: ProfileData = ProfileData {
     stature: 1741.0,
+    sample: (73.0, 23.8),
     head_neck: 242.9,
     trunk: [242.1, 215.5, 145.7],
     shoulder_to_hip: 515.5,
@@ -379,6 +384,8 @@ pub struct Segment {
     pub tip: Vec3,
     /// Mass in kg.
     pub mass: f32,
+    /// Fat as a fraction of `mass`.
+    pub fat_fraction: f32,
     /// Center of mass in the joint's local space.
     pub center_of_mass: Vec3,
 }
@@ -391,14 +398,23 @@ pub struct Humanoid {
     pub segments: Vec<Segment>,
     pub profile: BodyProfile,
     pub stature: f32,
+    pub composition: BodyComposition,
     /// Contact points under each foot, `[left, right]`: heel (foot space), ball of the foot (foot
     /// space) and toe tip (toe space).
     pub sole: [[Vec3; 3]; 2],
 }
 
 impl Humanoid {
-    /// Builds a body of the given stature (m) and mass (kg).
+    /// Builds a 30-year-old of average build for the given stature (m) and mass (kg).
     pub fn new(profile: BodyProfile, stature: f32, mass: f32) -> Self {
+        Self::with_composition(BodyComposition::estimate(profile, stature, mass, 30.0))
+    }
+
+    /// Builds a body from its size and composition. Bones follow stature; segment masses follow
+    /// the measured group's, with fat above or below that group's level added where people
+    /// store it.
+    pub fn with_composition(composition: BodyComposition) -> Self {
+        let BodyComposition { profile, stature, .. } = composition;
         let data = match profile {
             BodyProfile::Female => &FEMALE,
             BodyProfile::Male => &MALE,
@@ -621,15 +637,44 @@ impl Humanoid {
         let zero = Segment {
             tip: Vec3::ZERO,
             mass: 0.0,
+            fat_fraction: 0.0,
             center_of_mass: Vec3::ZERO,
         };
         let mut segments = vec![zero; HUMANOID_JOINTS];
         let (m, c) = (&data.mass, &data.com);
         let pos = |bone: usize| b.position(bone);
+        // Split the measured group's segment masses into fat and lean parts, then rebuild them
+        // with this body's amounts. Within a region fat follows segment mass (estimate).
+        let [trunk_fat, leg_fat, arm_fat] = regional_fat(profile);
+        let regions = [
+            (trunk_fat, m.upper_trunk + m.middle_trunk + m.lower_trunk),
+            (leg_fat, 2.0 * (m.thigh + m.shin + m.foot)),
+            (arm_fat, 2.0 * (m.upper_arm + m.forearm + m.hand)),
+        ];
+        let sample = BodyComposition::estimate(
+            profile,
+            data.stature / 1000.0,
+            data.sample.0,
+            data.sample.1,
+        );
+        let table_mass = regions.iter().map(|r| r.1).sum::<f32>() + m.head;
         let mut set = |bone: usize, tip: Vec3, fraction: f32, com: Vec3| {
+            let name = HUMAN_REGIONS.get(bone).copied().unwrap_or(Region::Head);
+            let fat_share = match name {
+                Region::Head => 0.0,
+                region => {
+                    let (fat, region_mass) = regions[region as usize];
+                    fat * fraction / region_mass
+                }
+            };
+            let lean_share = (fraction / table_mass - fat_share * sample.fat_fraction)
+                / (1.0 - sample.fat_fraction);
+            let fat = fat_share * composition.fat_mass();
+            let mass = fat + lean_share * composition.lean_mass();
             segments[bone] = Segment {
                 tip,
-                mass: fraction * mass,
+                mass,
+                fat_fraction: if mass > 0.0 { fat / mass } else { 0.0 },
                 center_of_mass: com,
             };
         };
@@ -682,6 +727,7 @@ impl Humanoid {
             segments,
             profile,
             stature,
+            composition,
             sole,
         }
     }
@@ -741,6 +787,24 @@ impl Humanoid {
         }
     }
 }
+
+/// Where fat is counted; the discriminant indexes the regional table.
+#[derive(Clone, Copy)]
+enum Region {
+    Trunk,
+    Leg,
+    Arm,
+    Head,
+}
+
+/// Region of each body joint, in [`HumanBone`] order.
+const HUMAN_REGIONS: [Region; BODY_JOINTS] = {
+    use Region::*;
+    [
+        Trunk, Trunk, Trunk, Trunk, Head, Head, Arm, Arm, Arm, Arm, Arm, Arm, Arm, Arm, Leg, Leg,
+        Leg, Leg, Leg, Leg, Leg, Leg,
+    ]
+};
 
 fn on_side(side: Side, left: HumanBone) -> ParentRef {
     ParentRef(Some(side.bone(left)))

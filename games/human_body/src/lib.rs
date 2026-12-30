@@ -3,8 +3,11 @@
 //! A mannequin built from published body measurements, on the engine's 52-joint [`Humanoid`].
 //!
 //! - `Space`: walk -> range of motion (each joint sweeps its human limits) -> stand
-//! - `B`    : bones only -> bones over body -> body only
+//! - `B`    : body with bones -> body -> bones -> muscles
 //! - `Tab`  : female / male proportions
+//! - `1` `2` `3`: slim / average / heavy build
+//! - `P`    : animated -> moved by its own muscles -> limp
+//! - `E`    : push the chest (only with physics on)
 //! - Drag / scroll: orbit and zoom, `R`: reset the view
 //!
 //! On desktop, pass a rigged `.glb` to view it with its own skeleton and animation instead:
@@ -20,6 +23,8 @@ use ab_engine::render::pbr_human::{
 
 const TILE: f32 = 0.5;
 const FLOOR_TILES: i32 = 14;
+/// Impulse of one push, N s: a firm shove.
+const PUSH: f32 = 45.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Motion {
@@ -33,6 +38,42 @@ pub enum View {
     Body,
     BodyAndBones,
     Bones,
+    Muscles,
+}
+
+/// What moves the mannequin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Physics {
+    /// Joint angles straight from the animation.
+    Animated,
+    /// Muscles pull the bones toward the animation. Standing balances on its own; the other
+    /// motions are carried by the hips.
+    Muscles,
+    /// Nothing holds the body up.
+    Limp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Build {
+    Slim,
+    Average,
+    Heavy,
+}
+
+impl Build {
+    fn body(self, male: bool) -> Humanoid {
+        let (profile, stature, average) = if male {
+            (BodyProfile::Male, 1.78, 78.0)
+        } else {
+            (BodyProfile::Female, 1.65, 62.0)
+        };
+        let mass = match self {
+            Self::Slim => 18.5 * stature * stature,
+            Self::Average => average,
+            Self::Heavy => 33.0 * stature * stature,
+        };
+        Humanoid::new(profile, stature, mass)
+    }
 }
 
 /// A loaded character with playback state.
@@ -47,14 +88,28 @@ struct LoadedActor {
 struct Mannequin {
     body: Humanoid,
     mesh_id: usize,
+    doll: Ragdoll,
 }
 
 pub struct HumanBodyGame {
-    mannequins: Vec<Mannequin>,
+    /// Built the first time each is shown: `[slim, average, heavy]`, female then male.
+    mannequins: [Option<Mannequin>; 6],
     actor: Option<LoadedActor>,
     bones_mesh_id: usize,
+    muscles_mesh_id: usize,
     floor_ids: [usize; 2],
     male: bool,
+    build: Build,
+    physics: Physics,
+    /// Set when the doll must take over from the current animation frame.
+    handover: bool,
+    /// Height the held body hangs above the floor.
+    lift: f32,
+    last_pose: Option<Pose>,
+    /// Height the camera looks at.
+    focus: f32,
+    /// Frames left until a scripted push.
+    push_in: Option<u32>,
     motion: Motion,
     view: View,
     walk: WalkCycle,
@@ -67,11 +122,19 @@ pub struct HumanBodyGame {
 impl Default for HumanBodyGame {
     fn default() -> Self {
         Self {
-            mannequins: Vec::new(),
+            mannequins: [const { None }; 6],
             actor: None,
             bones_mesh_id: 0,
+            muscles_mesh_id: 0,
             floor_ids: [0; 2],
             male: false,
+            build: Build::Average,
+            physics: Physics::Animated,
+            handover: true,
+            lift: 0.0,
+            last_pose: None,
+            focus: 0.88,
+            push_in: None,
             motion: Motion::Walk,
             view: View::BodyAndBones,
             walk: WalkCycle::default(),
@@ -117,8 +180,82 @@ impl HumanBodyGame {
         self
     }
 
+    pub fn with_physics(mut self, physics: Physics, build: Build) -> Self {
+        self.physics = physics;
+        self.build = build;
+        self
+    }
+
+    /// Schedules a push; used by the headless `capture` example.
+    pub fn with_push_at(mut self, frame: u32) -> Self {
+        self.push_in = Some(frame);
+        self
+    }
+
+    fn slot(&self) -> usize {
+        usize::from(self.male) * 3 + self.build as usize
+    }
+
+    /// Builds the selected mannequin if this is its first appearance.
+    fn prepare_mannequin(&mut self, ctx: &mut AppContext) {
+        let slot = self.slot();
+        if self.actor.is_some() || self.mannequins[slot].is_some() {
+            return;
+        }
+        let mut body = self.build.body(self.male);
+        let mesh = body_mesh::build_body(&body);
+        let doll = Ragdoll::new(&body);
+        let modeled = body_mesh::modeling_pose(&body);
+        body.bind_to(&modeled);
+        let mesh_id = ctx.register_human_mesh(&mesh);
+        let c = body.composition;
+        ab_engine::log::info!(
+            "{:?} {:.2} m, {:.0} kg | BMI {:.1} ({:?}) | fat {:.0}% | skeletal muscle {:.0} kg",
+            c.profile,
+            c.stature,
+            c.mass,
+            c.bmi(),
+            c.class(),
+            c.fat_fraction * 100.0,
+            c.muscle_mass
+        );
+        self.mannequins[slot] = Some(Mannequin { body, mesh_id, doll });
+    }
+
+    /// Pushes the chest the way the camera looks. Impulse in N s.
+    pub fn push(&mut self, impulse: f32) {
+        let slot = self.slot();
+        if let (Some(m), true) = (&mut self.mannequins[slot], self.physics != Physics::Animated) {
+            let away = Vec3::new(-self.yaw.sin(), 0.0, -self.yaw.cos());
+            m.doll.push_bone(HumanBone::Chest, away * impulse);
+        }
+    }
+
     fn handle_input(&mut self, ctx: &AppContext) {
         let input = &ctx.input;
+        for (key, build) in [
+            (KeyCode::Key1, Build::Slim),
+            (KeyCode::Key2, Build::Average),
+            (KeyCode::Key3, Build::Heavy),
+        ] {
+            if input.is_key_just_pressed(key) {
+                self.build = build;
+                self.handover = true;
+            }
+        }
+        if input.is_key_just_pressed(KeyCode::P) {
+            self.physics = match self.physics {
+                Physics::Animated => Physics::Muscles,
+                Physics::Muscles => Physics::Limp,
+                Physics::Limp => Physics::Animated,
+            };
+            // Going limp continues from wherever the muscles left the body.
+            self.handover = self.physics != Physics::Limp;
+            ab_engine::log::info!("HumanBody physics -> {:?}", self.physics);
+        }
+        if input.is_key_just_pressed(KeyCode::E) {
+            self.push(PUSH);
+        }
         if input.is_key_just_pressed(KeyCode::Space) {
             self.motion = match self.motion {
                 Motion::Walk => Motion::RangeOfMotion,
@@ -126,17 +263,20 @@ impl HumanBodyGame {
                 Motion::Stand => Motion::Walk,
             };
             self.time = 0.0;
+            self.handover |= self.physics == Physics::Muscles;
             ab_engine::log::info!("HumanBody motion -> {:?}", self.motion);
         }
         if input.is_key_just_pressed(KeyCode::B) {
             self.view = match self.view {
                 View::BodyAndBones => View::Body,
                 View::Body => View::Bones,
-                View::Bones => View::BodyAndBones,
+                View::Bones if self.actor.is_none() => View::Muscles,
+                View::Bones | View::Muscles => View::BodyAndBones,
             };
         }
         if input.is_key_just_pressed(KeyCode::Tab) {
             self.male = !self.male;
+            self.handover = true;
         }
         if input.is_key_just_pressed(KeyCode::R) {
             let fresh = Self::default();
@@ -167,8 +307,12 @@ impl HumanBodyGame {
                 .collect();
         }
 
-        let body = &self.mannequins[usize::from(self.male)].body;
-        let pose = match self.motion {
+        let slot = self.slot();
+        let Some(Mannequin { body, doll, .. }) = &mut self.mannequins[slot] else {
+            return Vec::new();
+        };
+        let body = &*body;
+        let mut pose = match self.motion {
             Motion::Walk => self.walk.advance(body, dt),
             Motion::RangeOfMotion | Motion::Stand => {
                 let mut pose = if self.motion == Motion::Stand {
@@ -188,7 +332,40 @@ impl HumanBodyGame {
                 pose
             }
         };
-        body.skeleton.compute_world_matrices(&pose)
+        if self.physics == Physics::Animated {
+            self.lift = 0.0;
+        } else {
+            // The movement test lifts the feet clear of the floor, so the legs can swing.
+            let held = self.physics == Physics::Muscles && self.motion != Motion::Stand;
+            let goal = if held && self.motion == Motion::RangeOfMotion { 0.45 } else { 0.0 };
+            self.lift = if self.handover { goal } else { self.lift + (goal - self.lift) * (4.0 * dt).min(1.0) };
+            pose.local_transforms[0].position.y += self.lift;
+            if self.handover {
+                match &self.last_pose {
+                    Some(before) if self.motion == Motion::Walk => doll.set_motion(body, before, &pose, dt),
+                    _ => doll.set_pose(body, &pose),
+                }
+            }
+            doll.drive = match self.physics {
+                Physics::Limp => Drive::Limp,
+                _ if held => Drive::HeldHips,
+                _ => Drive::Balance,
+            };
+            let target = pose;
+            pose = doll.step(body, &target, dt);
+            self.last_pose = Some(target);
+        }
+        self.handover = false;
+        let world = body.skeleton.compute_world_matrices(&pose);
+        if self.physics == Physics::Animated {
+            self.last_pose = Some(pose);
+            if self.view == View::Muscles {
+                // Nothing drives the muscles here, but they still stretch and shorten.
+                doll.muscles.track(body, &world);
+                doll.muscles.settle();
+            }
+        }
+        world
     }
 }
 
@@ -320,37 +497,44 @@ impl Game for HumanBodyGame {
                 .collect();
             &actor.character.skeleton
         } else {
-            for (profile, stature, mass) in [
-                (BodyProfile::Female, 1.65, 62.0),
-                (BodyProfile::Male, 1.78, 78.0),
-            ] {
-                let mut body = Humanoid::new(profile, stature, mass);
-                let mesh = body_mesh::build_body(&body);
-                let modeled = body_mesh::modeling_pose(&body);
-                body.bind_to(&modeled);
-                let mesh_id = ctx.register_human_mesh(&mesh);
-                self.mannequins.push(Mannequin { body, mesh_id });
-            }
-            &self.mannequins[0].body.skeleton
+            self.prepare_mannequin(ctx);
+            let slot = self.slot();
+            let Some(m) = &self.mannequins[slot] else { return };
+            self.muscles_mesh_id = ctx.register_human_mesh(&muscle_mesh(&m.doll.muscles));
+            &m.body.skeleton
         };
         let world = joints.compute_world_matrices(&joints.rest_pose());
         self.bones_mesh_id = ctx.register_human_mesh(&skeleton_debug_mesh(joints, &world, 0.02));
         ab_engine::log::info!(
-            "HumanBody ready | Space: motion | B: bones | Tab: female/male | Drag/Scroll: view"
+            "HumanBody ready | Space: motion | P: physics | E: push | B: bones/muscles | 1-3: build | Tab: female/male"
         );
     }
 
     fn update(&mut self, ctx: &mut AppContext, dt: f32) {
         self.handle_input(ctx);
+        self.prepare_mannequin(ctx);
+        if let Some(frames) = &mut self.push_in {
+            if *frames == 0 {
+                self.push_in = None;
+                self.push(PUSH);
+            } else {
+                *frames -= 1;
+            }
+        }
         let world = self.animate(dt);
         let root = if self.actor.is_some() {
             Vec3::ZERO
         } else {
-            self.walk.root
+            // Follow the body when it falls.
+            let hips = world.first().map_or(Vec3::ZERO, |m| m.w_axis.truncate());
+            self.focus += (hips.y * 0.95 - self.focus) * (4.0 * dt).min(1.0);
+            Vec3::new(hips.x, 0.0, hips.z)
         };
+        let slot = self.slot();
+        let mannequin = self.mannequins[slot].as_ref();
 
         ctx.camera.set_orbit(
-            root + Vec3::Y * 0.88,
+            root + Vec3::Y * self.focus,
             self.distance,
             self.yaw,
             self.pitch,
@@ -373,7 +557,7 @@ impl Game for HumanBodyGame {
             });
         }
 
-        if self.view != View::Bones {
+        if matches!(self.view, View::Body | View::BodyAndBones) {
             if let Some(actor) = &self.actor {
                 for (part, &mesh_id) in actor.character.parts.iter().zip(&actor.mesh_ids) {
                     ctx.submit_human_draw(HumanDrawCall {
@@ -383,8 +567,7 @@ impl Game for HumanBodyGame {
                         bone_matrices: part.bone_matrices(&world),
                     });
                 }
-            } else {
-                let m = &self.mannequins[usize::from(self.male)];
+            } else if let Some(m) = mannequin {
                 let mut material = HumanMaterial::standard([0.42, 0.44, 0.47, 1.0]);
                 material.roughness = 0.5;
                 ctx.submit_human_draw(HumanDrawCall {
@@ -403,14 +586,36 @@ impl Game for HumanBodyGame {
         if self.view != View::Body {
             let skeleton = match &self.actor {
                 Some(actor) => &actor.character.skeleton,
-                None => &self.mannequins[usize::from(self.male)].body.skeleton,
+                None => match mannequin {
+                    Some(m) => &m.body.skeleton,
+                    None => return,
+                },
             };
-            let mesh = skeleton_debug_mesh(skeleton, &world, 0.018);
+            let mut mesh = skeleton_debug_mesh(skeleton, &world, 0.018);
+            if self.view == View::Muscles {
+                for v in &mut mesh.vertices {
+                    v.tangent = [0.52, 0.49, 0.40, 1.0];
+                }
+            }
             ctx.update_human_mesh_vertices(self.bones_mesh_id, &mesh.vertices);
             ctx.submit_human_draw(HumanDrawCall {
                 mesh_id: self.bones_mesh_id,
                 model: Mat4::IDENTITY,
-                material: HumanMaterial::debug_overlay(),
+                material: if self.view == View::Muscles {
+                    HumanMaterial::debug_solid()
+                } else {
+                    HumanMaterial::debug_overlay()
+                },
+                bone_matrices: Vec::new(),
+            });
+        }
+        if let (View::Muscles, Some(m)) = (self.view, mannequin) {
+            let mesh = muscle_mesh(&m.doll.muscles);
+            ctx.update_human_mesh_vertices(self.muscles_mesh_id, &mesh.vertices);
+            ctx.submit_human_draw(HumanDrawCall {
+                mesh_id: self.muscles_mesh_id,
+                model: Mat4::IDENTITY,
+                material: HumanMaterial::debug_solid(),
                 bone_matrices: Vec::new(),
             });
         }
@@ -419,7 +624,7 @@ impl Game for HumanBodyGame {
 
 pub fn app_config() -> AppConfig {
     AppConfig {
-        title: "abGameEngine — Human Body (Space: motion | B: bones | Tab: female/male | R: reset)"
+        title: "abGameEngine — Human Body (Space: motion | P: physics | E: push | B: bones/muscles | 1-3: build | Tab: female/male)"
             .to_string(),
         width: 1280,
         height: 720,

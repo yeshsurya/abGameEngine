@@ -1,17 +1,15 @@
 //! Mannequin mesh grown around a [`Humanoid`] skeleton.
 //!
 //! Limb thickness follows from the published segment masses: a segment of known mass, length and
-//! density has a known average cross-section. Shapes are blended as a signed distance field and
+//! density has a known average cross-section, and density follows from its fat content. Shapes are blended as a signed distance field and
 //! meshed with surface nets, then skinned by distance to nearby bones.
 
 use std::f32::consts::PI;
 
-use ab_engine::animation::finger_joint;
+use ab_engine::animation::{composition::density, finger_joint, Segment};
 use ab_engine::prelude::*;
 use ab_engine::render::pbr_human::{HumanMeshData, SkinnedVertex};
 
-/// Average body density, kg/m^3.
-const DENSITY: f32 = 1000.0;
 
 #[derive(Clone, Copy)]
 enum Shape {
@@ -164,7 +162,7 @@ pub fn build_body(body: &Humanoid) -> HumanMeshData {
     // Mean radius of a round segment, and mean cross-section area of a trunk part.
     let radius = |joint: usize| {
         let s = &body.segments[joint];
-        (s.mass / (DENSITY * PI * s.tip.length())).sqrt()
+        (s.mass / (density(s.fat_fraction) * PI * s.tip.length())).sqrt()
     };
     let cone = |joint: usize, a: Vec3, b: Vec3, ra: f32, rb: f32| Part {
         shape: Shape::Cone {
@@ -193,8 +191,8 @@ pub fn build_body(body: &Humanoid) -> HumanMeshData {
 
     // --- Trunk. Ellipse half axes `(across, deep)` from area and a width-to-depth ratio.
     use HumanBone::*;
-    let section = |mass: f32, length: f32, ratio: f32| {
-        let product = mass / (DENSITY * PI * length);
+    let section = |s: Segment, length: f32, ratio: f32| {
+        let product = s.mass / (density(s.fat_fraction) * PI * length);
         ((product * ratio).sqrt(), (product / ratio).sqrt())
     };
     let seg = |b: HumanBone| body.segments[b as usize];
@@ -203,15 +201,19 @@ pub fn build_body(body: &Humanoid) -> HumanMeshData {
     let lower = seg(Hips).tip.y;
     let middle = seg(Spine).tip.y;
     let upper = seg(Chest).tip.y * 2.0;
-    let (px, pz) = section(seg(Hips).mass, lower, if male { 1.45 } else { 1.60 });
-    let (wx, wz) = section(seg(Spine).mass, middle, 1.40);
-    let (cx, cz) = section(seg(Chest).mass * 2.0, upper, if male { 1.65 } else { 1.50 });
+    let (px, pz) = section(seg(Hips), lower, if male { 1.45 } else { 1.60 });
+    // Belly fat rounds the waist and sits in front (shape is an estimate, amount is not).
+    let paunch = smoothstep(0.28, 0.52, seg(Spine).fat_fraction);
+    let (wx, wz) = section(seg(Spine), middle, 1.40 - 0.38 * paunch);
+    let belly = Vec3::Z * 0.030 * h * paunch;
+    let (cx, cz) = section(seg(Chest), upper * 0.5, if male { 1.65 } else { 1.50 });
     let waist = if male { 0.94 } else { 0.84 };
+    let waist = waist + (1.02 - waist) * paunch;
 
     let mut trunk = vec![
         ellipsoid(hips, Vec3::new(0.0, lower * 0.12, -0.006 * h), Vec3::new(px * 1.12, lower * 0.72, pz * 1.02)),
-        ellipsoid(spine, Vec3::new(0.0, -lower * 0.05, 0.004 * h), Vec3::new(wx * 0.98, middle * 0.62, wz)),
-        ellipsoid(spine, Vec3::new(0.0, middle * 0.42, 0.006 * h), Vec3::new(wx * waist, middle * 0.70, wz * 0.92)),
+        ellipsoid(spine, belly + Vec3::new(0.0, -lower * 0.05, 0.004 * h), Vec3::new(wx * 0.98, middle * 0.62, wz)),
+        ellipsoid(spine, belly * 0.7 + Vec3::new(0.0, middle * 0.42, 0.006 * h), Vec3::new(wx * waist, middle * 0.70, wz * 0.92)),
         ellipsoid(chest, Vec3::new(0.0, upper * 0.10, 0.008 * h), Vec3::new(cx * 1.02, upper * 0.72, cz * 1.10)),
         ellipsoid(upper_chest, Vec3::new(0.0, upper * 0.02, 0.006 * h), Vec3::new(cx * 1.10, upper * 0.42, cz * 0.95)),
         // Neck: girth from the face proportions, 329 mm at 1735 mm of stature.
@@ -595,8 +597,8 @@ mod tests {
                 top = top.max(a.y);
             }
             // Outward winding gives positive volume; mass and density say what it should be.
-            let ratio = volume * DENSITY / mass;
-            println!("V {profile:?} {ratio}");
+            let expected: f32 = body.segments.iter().map(|s| s.mass / density(s.fat_fraction)).sum();
+            let ratio = volume / expected;
             assert!((0.88..1.12).contains(&ratio), "{profile:?} volume ratio {ratio}");
             assert!((top - stature).abs() < 0.02, "top {top}");
             for v in &mesh.vertices {

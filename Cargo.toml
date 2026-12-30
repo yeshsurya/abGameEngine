@@ -59,3 +59,10 @@ opt-level = "s"
 lto = true
 codegen-units = 1
 strip = true
+
+# Muscle and rigid-body simulation is too slow without optimization, even while developing.
+[profile.dev.package.ab_animation]
+opt-level = 2
+
+[profile.dev.package.glam]
+opt-level = 2

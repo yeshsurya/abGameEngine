@@ -3,6 +3,8 @@ name = "human_body"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+# `human_showcase` already has an example called `capture`.
+autoexamples = false
 
 [lib]
 crate-type = ["cdylib", "rlib"]
@@ -19,3 +21,7 @@ wasm-bindgen.workspace = true
 
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "android")))'.dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }
+
+[[example]]
+name = "capture_body"
+path = "examples/capture.rs"

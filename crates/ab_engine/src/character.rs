@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use ab_animation::{AnimationClip, Joint, JointTrack, Pose, Skeleton};
+use ab_animation::{AnimationClip, Joint, JointTrack, Musculature, Pose, Skeleton};
 use ab_assets::gltf_loader::{LoadedGltfScene, LoadedMesh};
 use ab_math::{Aabb, Mat4, Vec3};
 use ab_render::pbr_human::{HumanMaterial, HumanMeshData, SkinnedVertex, MAX_BONES};
@@ -243,6 +243,75 @@ pub fn skeleton_debug_mesh(
     mesh
 }
 
+/// Rings and sides of each muscle in [`muscle_mesh`].
+const MUSCLE_RINGS: usize = 13;
+const MUSCLE_SIDES: usize = 8;
+
+/// Builds a mesh of every muscle along its current path: a belly that keeps its volume, so it
+/// thickens as it shortens, between two pale tendons. Color runs from dark to bright red with
+/// activation.
+///
+/// Call it after [`Musculature::track`] or a ragdoll step. Topology never changes, so stream the
+/// vertices each frame. Draw with [`HumanMaterial::debug_solid`] and no bone matrices.
+pub fn muscle_mesh(musculature: &Musculature) -> HumanMeshData {
+    let mut mesh = HumanMeshData {
+        vertices: Vec::new(),
+        indices: Vec::new(),
+    };
+    for ((muscle, state), path) in musculature
+        .muscles
+        .iter()
+        .zip(&musculature.states)
+        .zip(&musculature.paths)
+    {
+        let base = mesh.vertices.len() as u32;
+        let radii = muscle.outline(path.length);
+        // Walk along the path, placing rings at even distances.
+        let (mut segment, mut passed) = (0, 0.0);
+        let mut side = Vec3::ZERO;
+        for ring in 0..MUSCLE_RINGS {
+            let t = ring as f32 / (MUSCLE_RINGS - 1) as f32;
+            let along = t * path.length;
+            let last = path.points.len() - 2;
+            while segment < last
+                && along > passed + path.points[segment].distance(path.points[segment + 1])
+            {
+                passed += path.points[segment].distance(path.points[segment + 1]);
+                segment += 1;
+            }
+            let (a, b) = (path.points[segment], path.points[segment + 1]);
+            let axis = (b - a).try_normalize().unwrap_or(Vec3::Y);
+            let center = a + axis * (along - passed).clamp(0.0, a.distance(b));
+            // Carry one side direction along, so the tube does not twist.
+            side = side.reject_from_normalized(axis).try_normalize().unwrap_or(axis.any_orthonormal_vector());
+            let up = axis.cross(side);
+            let (radius, belly) = radii(t);
+            let red = Vec3::new(0.15, 0.018, 0.016).lerp(Vec3::new(1.0, 0.13, 0.03), state.activation.sqrt());
+            let color = Vec3::new(0.62, 0.57, 0.46).lerp(red, belly);
+            for k in 0..MUSCLE_SIDES {
+                let angle = k as f32 / MUSCLE_SIDES as f32 * std::f32::consts::TAU;
+                let normal = side * angle.cos() + up * angle.sin();
+                mesh.vertices.push(SkinnedVertex {
+                    position: (center + normal * radius).to_array(),
+                    normal: normal.to_array(),
+                    tangent: [color.x, color.y, color.z, 1.0],
+                    uv: [0.0, 0.0],
+                    joints: [0; 4],
+                    weights: [1.0, 0.0, 0.0, 0.0],
+                });
+            }
+        }
+        let n = MUSCLE_SIDES as u32;
+        for ring in 0..MUSCLE_RINGS as u32 - 1 {
+            for k in 0..n {
+                let (a, b) = (base + ring * n + k, base + ring * n + (k + 1) % n);
+                mesh.indices.extend([a, b, b + n, a, b + n, a + n]);
+            }
+        }
+    }
+    mesh
+}
+
 fn side_color(name: &str) -> [f32; 3] {
     let lower = name.to_lowercase();
     let has = |word: &str, letter: &str| {
@@ -427,5 +496,36 @@ mod tests {
             println!("{path}: {} joints, {} clips, size {size}", c.skeleton.joints.len(), c.clips.len());
             assert!(size.y > size.x.max(size.z), "a person should be tallest along Y");
         }
+    }
+
+    #[test]
+    fn muscle_mesh_faces_outward_and_bulges_when_shortened() {
+        use ab_animation::{HumanBone, JointAngles, Musculature};
+        let body = Humanoid::new(BodyProfile::Male, 1.78, 78.0);
+        let mut muscles = Musculature::new(&body);
+        let i = muscles.named("Brachialis").next().unwrap();
+        let ring = MUSCLE_RINGS * MUSCLE_SIDES;
+        let mut measure = |elbow: f32| {
+            let mut pose = body.rest_pose();
+            let bend = JointAngles::degrees(elbow, 0.0, 0.0);
+            body.set_angles(&mut pose, HumanBone::LeftForearm as usize, bend);
+            muscles.track(&body, &body.skeleton.compute_world_matrices(&pose));
+            let mesh = muscle_mesh(&muscles);
+            assert_eq!(mesh.vertices.len(), ring * muscles.muscles.len());
+            let at = |i: u32| Vec3::from(mesh.vertices[i as usize].position);
+            let first = (i * ring) as u32;
+            let own = mesh.indices.chunks(3).filter(|t| t[0] >= first && t[0] < first + ring as u32);
+            let volume: f32 = own.map(|t| at(t[0]).dot(at(t[1]).cross(at(t[2]))) / 6.0).sum();
+            let middle = &mesh.vertices[i * ring..(i + 1) * ring];
+            let widest = middle
+                .chunks(MUSCLE_SIDES)
+                .map(|r| Vec3::from(r[0].position).distance(Vec3::from(r[MUSCLE_SIDES / 2].position)))
+                .fold(0.0, f32::max);
+            (volume, widest)
+        };
+        let ((straight_volume, straight), (bent_volume, bent)) = (measure(0.0), measure(110.0));
+        assert!(straight_volume > 0.0 && bent_volume > 0.0);
+        assert!(bent > straight * 1.08, "{straight} {bent}");
+        assert!((bent_volume / straight_volume - 1.0).abs() < 0.12);
     }
 }

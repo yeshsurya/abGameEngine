@@ -70,6 +70,8 @@ pub enum ShaderMode {
     /// Shaded by view angle and drawn over everything, for skeletons and other debug shapes.
     /// `tangent.xyz` is the vertex color.
     DebugOverlay = 5,
+    /// Same coloring, but hidden behind nearer surfaces like any solid object.
+    DebugSolid = 6,
 }
 
 /// Physically-based material parameters for human skin, eyes, hair, and standard props/clothing.
@@ -152,6 +154,14 @@ impl HumanMaterial {
     pub fn debug_overlay() -> Self {
         Self {
             shader_mode: ShaderMode::DebugOverlay,
+            ..Self::standard([1.0; 4])
+        }
+    }
+
+    /// See [`ShaderMode::DebugSolid`]. The color comes from the vertices.
+    pub fn debug_solid() -> Self {
+        Self {
+            shader_mode: ShaderMode::DebugSolid,
             ..Self::standard([1.0; 4])
         }
     }
@@ -391,6 +401,7 @@ pub struct HumanPbrPipeline {
     hair_shadow_pipeline: wgpu::RenderPipeline,
     hair_scene_pipeline: wgpu::RenderPipeline,
     overlay_pipeline: wgpu::RenderPipeline,
+    solid_pipeline: wgpu::RenderPipeline,
 
     _shadow_texture: wgpu::Texture,
     shadow_view: wgpu::TextureView,
@@ -799,6 +810,15 @@ impl HumanPbrPipeline {
             false,
             wgpu::CompareFunction::Always,
         );
+        let solid_pipeline = make_scene_pipeline(
+            "debug_solid_pipeline",
+            "vs_overlay",
+            "fs_overlay",
+            Some(wgpu::Face::Back),
+            None,
+            false,
+            wgpu::CompareFunction::Less,
+        );
 
         Self {
             shadow_pipeline,
@@ -806,6 +826,7 @@ impl HumanPbrPipeline {
             hair_shadow_pipeline,
             hair_scene_pipeline,
             overlay_pipeline,
+            solid_pipeline,
             _shadow_texture: shadow_texture,
             shadow_view,
             shadow_light_vp_buffer,
@@ -1015,6 +1036,7 @@ impl HumanPbrPipeline {
             pass.set_pipeline(match draw.material.shader_mode {
                 ShaderMode::HairStrands => &self.hair_scene_pipeline,
                 ShaderMode::DebugOverlay => &self.overlay_pipeline,
+                ShaderMode::DebugSolid => &self.solid_pipeline,
                 _ => &self.scene_pipeline,
             });
             pass.set_bind_group(1, &slot.bind_group, &[]);
