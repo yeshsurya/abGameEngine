@@ -5,6 +5,7 @@ use std::sync::Arc;
 use ab_ecs::{DrawItem, Scene};
 use ab_input::{InputState, KeyCode, PointerButton};
 use ab_math::{Camera3D, Vec2};
+use ab_render::pbr_human::{HumanDrawCall, HumanLightRig, HumanMeshData, SkinnedVertex};
 use ab_render::Renderer;
 use web_time::Instant;
 use winit::application::ApplicationHandler;
@@ -49,6 +50,11 @@ pub struct AppContext {
     pub viewport: (u32, u32),
     pub elapsed: f32,
     pub frame_count: u64,
+    human_meshes: Vec<HumanMeshData>,
+    uploaded_human_meshes: usize,
+    pending_human_vertex_updates: Vec<(usize, Vec<SkinnedVertex>)>,
+    human_draws: Vec<HumanDrawCall>,
+    human_light_rig: HumanLightRig,
 }
 
 impl AppContext {
@@ -63,7 +69,48 @@ impl AppContext {
             viewport: (width, height),
             elapsed: 0.0,
             frame_count: 0,
+            human_meshes: Vec::new(),
+            uploaded_human_meshes: 0,
+            pending_human_vertex_updates: Vec::new(),
+            human_draws: Vec::new(),
+            human_light_rig: HumanLightRig::studio_portrait(),
         }
+    }
+
+    /// Registers a skinned PBR mesh for `HumanPbrPipeline` (safe to call before async GPU init).
+    pub fn register_human_mesh(&mut self, data: &HumanMeshData) -> usize {
+        let id = self.human_meshes.len();
+        self.human_meshes.push(data.clone());
+        id
+    }
+
+    /// Queues a dynamic vertex buffer update (e.g., live FACS facial blendshape morphing).
+    pub fn update_human_mesh_vertices(&mut self, mesh_id: usize, vertices: &[SkinnedVertex]) {
+        if let Some(slot) = self.human_meshes.get_mut(mesh_id) {
+            slot.vertices.clear();
+            slot.vertices.extend_from_slice(vertices);
+        }
+        if let Some((_, existing)) = self
+            .pending_human_vertex_updates
+            .iter_mut()
+            .find(|(id, _)| *id == mesh_id)
+        {
+            existing.clear();
+            existing.extend_from_slice(vertices);
+        } else {
+            self.pending_human_vertex_updates
+                .push((mesh_id, vertices.to_vec()));
+        }
+    }
+
+    /// Submits a skinned/PBR human draw call for the current frame.
+    pub fn submit_human_draw(&mut self, draw: HumanDrawCall) {
+        self.human_draws.push(draw);
+    }
+
+    /// Sets the active 3-point studio lighting rig used by `HumanPbrPipeline`.
+    pub fn set_human_light_rig(&mut self, rig: HumanLightRig) {
+        self.human_light_rig = rig;
     }
 }
 
@@ -128,9 +175,27 @@ impl<G: Game> AppRunner<G> {
         self.game.update(&mut self.ctx, dt);
 
         if let Some(renderer) = self.renderer.as_mut() {
+            while self.ctx.uploaded_human_meshes < self.ctx.human_meshes.len() {
+                let data = &self.ctx.human_meshes[self.ctx.uploaded_human_meshes];
+                renderer.upload_human_mesh(data);
+                self.ctx.uploaded_human_meshes += 1;
+            }
+            for (mesh_id, verts) in self.ctx.pending_human_vertex_updates.drain(..) {
+                if mesh_id < self.ctx.uploaded_human_meshes {
+                    renderer.update_human_mesh_vertices(mesh_id, &verts);
+                }
+            }
+
             let mut draw_items = self.ctx.scene.collect_draw_items();
             draw_items.append(&mut self.ctx.frame_draw_items);
-            match renderer.render(&self.ctx.camera, &draw_items) {
+            let human_draws: Vec<HumanDrawCall> = self.ctx.human_draws.drain(..).collect();
+
+            match renderer.render(
+                &self.ctx.camera,
+                &draw_items,
+                &self.ctx.human_light_rig,
+                &human_draws,
+            ) {
                 Ok(()) => {}
                 Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                     let (w, h) = renderer.size();
@@ -141,6 +206,9 @@ impl<G: Game> AppRunner<G> {
                 }
                 Err(e) => log::warn!("Surface render error: {e:?}"),
             }
+        } else {
+            self.ctx.frame_draw_items.clear();
+            self.ctx.human_draws.clear();
         }
 
         self.ctx.input.end_frame();
@@ -247,6 +315,7 @@ impl<G: Game + 'static> ApplicationHandler<UserEvent> for AppRunner<G> {
             // Release GPU surface on Android backgrounding; recreated cleanly on resume.
             self.renderer = None;
             self.window = None;
+            self.ctx.uploaded_human_meshes = 0;
         }
     }
 

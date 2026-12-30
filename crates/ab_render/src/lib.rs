@@ -1,6 +1,8 @@
 //! Cross-platform 3D wgpu renderer (Desktop DX12/Vulkan, Web WebGL2/WebGPU, Android Vulkan/GLES3).
 
+pub mod ibl;
 pub mod mesh;
+pub mod pbr_human;
 
 use std::collections::HashMap;
 
@@ -8,6 +10,7 @@ use ab_ecs::{DrawItem, MeshId};
 use ab_math::{Camera3D, Vec3};
 use bytemuck::{Pod, Zeroable};
 use mesh::{MeshData, Vertex};
+use pbr_human::{HumanDrawCall, HumanLightRig, HumanMeshData, HumanPbrPipeline, SkinnedVertex};
 use wgpu::util::DeviceExt;
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -66,6 +69,7 @@ pub struct Renderer {
     meshes: Vec<GpuMesh>,
     instance_buffer: wgpu::Buffer,
     instance_capacity: usize,
+    human_pbr: HumanPbrPipeline,
     pub clear_color: [f64; 4],
     pub sun_direction: Vec3,
     pub sun_color: Vec3,
@@ -240,6 +244,8 @@ impl Renderer {
             mapped_at_creation: false,
         });
 
+        let human_pbr = HumanPbrPipeline::new(&device, &queue, config.format, DEPTH_FORMAT);
+
         let mut renderer = Self {
             surface,
             device,
@@ -252,6 +258,7 @@ impl Renderer {
             meshes: Vec::new(),
             instance_buffer,
             instance_capacity: initial_capacity,
+            human_pbr,
             clear_color,
             sun_direction: Vec3::new(-0.45, -0.8, -0.4).normalize(),
             sun_color: Vec3::new(1.0, 0.96, 0.88),
@@ -322,7 +329,22 @@ impl Renderer {
         texture.create_view(&wgpu::TextureViewDescriptor::default())
     }
 
-    pub fn render(&mut self, camera: &Camera3D, items: &[DrawItem]) -> Result<(), wgpu::SurfaceError> {
+    pub fn upload_human_mesh(&mut self, data: &HumanMeshData) -> usize {
+        self.human_pbr.upload_mesh(&self.device, data)
+    }
+
+    pub fn update_human_mesh_vertices(&mut self, mesh_id: usize, vertices: &[SkinnedVertex]) {
+        self.human_pbr
+            .update_mesh_vertices(&self.queue, mesh_id, vertices);
+    }
+
+    pub fn render(
+        &mut self,
+        camera: &Camera3D,
+        items: &[DrawItem],
+        human_light_rig: &HumanLightRig,
+        human_draws: &[HumanDrawCall],
+    ) -> Result<(), wgpu::SurfaceError> {
         let camera_uniform = CameraUniform {
             view_proj: camera.view_projection_matrix().to_cols_array_2d(),
             camera_pos: [camera.eye.x, camera.eye.y, camera.eye.z, 1.0],
@@ -376,6 +398,16 @@ impl Renderer {
             );
         }
 
+        if !human_draws.is_empty() {
+            self.human_pbr.prepare(
+                &self.device,
+                &self.queue,
+                camera,
+                human_light_rig,
+                human_draws,
+            );
+        }
+
         let frame = self.surface.get_current_texture()?;
         let view = frame
             .texture
@@ -386,6 +418,10 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("ab_render_encoder"),
             });
+
+        if !human_draws.is_empty() {
+            self.human_pbr.record_shadow_pass(&mut encoder, human_draws);
+        }
 
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -415,15 +451,21 @@ impl Renderer {
                 occlusion_query_set: None,
             });
 
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.camera_bind_group, &[]);
-            pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
+            if !batches.is_empty() {
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &self.camera_bind_group, &[]);
+                pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
 
-            for (mesh_idx, start, end) in batches {
-                let mesh = &self.meshes[mesh_idx];
-                pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
-                pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
-                pass.draw_indexed(0..mesh.num_indices, 0, start..end);
+                for (mesh_idx, start, end) in batches {
+                    let mesh = &self.meshes[mesh_idx];
+                    pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                    pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+                    pass.draw_indexed(0..mesh.num_indices, 0, start..end);
+                }
+            }
+
+            if !human_draws.is_empty() {
+                self.human_pbr.record_scene_pass(&mut pass, human_draws);
             }
         }
 

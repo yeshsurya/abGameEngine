@@ -4,6 +4,8 @@ members = [
     "crates/ab_math",
     "crates/ab_ecs",
     "crates/ab_input",
+    "crates/ab_assets",
+    "crates/ab_animation",
     "crates/ab_particles",
     "crates/ab_render",
     "crates/ab_platform",
@@ -11,6 +13,7 @@ members = [
     "crates/ab_cli",
     "games/hello_3d",
     "games/particle_lab",
+    "games/human_showcase",
 ]
 
 [workspace.package]
@@ -22,6 +25,8 @@ license = "MIT OR Apache-2.0"
 ab_math = { path = "crates/ab_math" }
 ab_ecs = { path = "crates/ab_ecs" }
 ab_input = { path = "crates/ab_input" }
+ab_assets = { path = "crates/ab_assets" }
+ab_animation = { path = "crates/ab_animation" }
 ab_particles = { path = "crates/ab_particles" }
 ab_render = { path = "crates/ab_render" }
 ab_platform = { path = "crates/ab_platform" }
