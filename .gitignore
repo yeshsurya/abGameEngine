@@ -1,0 +1,14 @@
+/target
+Cargo.lock
+dist/
+pkg/
+*.apk
+*.aab
+templates/android/.gradle/
+templates/android/.idea/
+templates/android/local.properties
+templates/android/build/
+templates/android/app/build/
+templates/android/app/src/main/jniLibs/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,52 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ab_math",
+    "crates/ab_ecs",
+    "crates/ab_input",
+    "crates/ab_render",
+    "crates/ab_platform",
+    "crates/ab_engine",
+    "crates/ab_cli",
+    "games/hello_3d",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+ab_math = { path = "crates/ab_math" }
+ab_ecs = { path = "crates/ab_ecs" }
+ab_input = { path = "crates/ab_input" }
+ab_render = { path = "crates/ab_render" }
+ab_platform = { path = "crates/ab_platform" }
+ab_engine = { path = "crates/ab_engine" }
+
+glam = { version = "0.29", features = ["bytemuck"] }
+bytemuck = { version = "1.19", features = ["derive"] }
+wgpu = "24.0"
+winit = "0.30"
+log = "0.4"
+env_logger = "0.11"
+pollster = "0.4"
+clap = { version = "4.5", features = ["derive"] }
+web-time = "1.1"
+
+# WebAssembly dependencies
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = "0.3"
+console_error_panic_hook = "0.1"
+console_log = "1.0"
+
+# Android dependencies
+android-activity = { version = "0.6", features = ["game-activity"] }
+android_logger = "0.14"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

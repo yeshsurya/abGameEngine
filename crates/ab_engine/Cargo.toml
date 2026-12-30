@@ -1,0 +1,13 @@
+[package]
+name = "ab_engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ab_math.workspace = true
+ab_ecs.workspace = true
+ab_input.workspace = true
+ab_render.workspace = true
+ab_platform.workspace = true
+log.workspace = true

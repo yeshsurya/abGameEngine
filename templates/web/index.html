@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>{{GAME_NAME}} — abGameEngine</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <div id="ab-shell">
+    <canvas id="ab-canvas"></canvas>
+    <div id="ab-hud">
+      <span class="badge">abGameEngine</span>
+      <span class="hint">Drag / Touch to orbit &middot; Scroll to zoom &middot; WASD to move &middot; Space / Tap to boost</span>
+    </div>
+    <div id="ab-error" hidden></div>
+  </div>
+  <script type="module">
+    import init from "./pkg/{{GAME_NAME}}.js";
+
+    const canvas = document.getElementById("ab-canvas");
+    const errBox = document.getElementById("ab-error");
+
+    function syncCanvasSize() {
+      const dpr = window.devicePixelRatio || 1;
+      canvas.width = Math.max(1, Math.floor(window.innerWidth * dpr));
+      canvas.height = Math.max(1, Math.floor(window.innerHeight * dpr));
+    }
+
+    syncCanvasSize();
+    window.addEventListener("resize", syncCanvasSize);
+
+    init().catch((err) => {
+      // winit's control flow throws a benign exception on wasm start; only show real errors.
+      const msg = String(err || "");
+      if (!msg.includes("Using exceptions for control flow")) {
+        errBox.hidden = false;
+        errBox.textContent = "Failed to initialize abGameEngine WebAssembly: " + msg;
+        console.error(err);
+      }
+    });
+  </script>
+</body>
+</html>

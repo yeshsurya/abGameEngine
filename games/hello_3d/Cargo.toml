@@ -1,0 +1,18 @@
+[package]
+name = "hello_3d"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "hello_3d_desktop"
+path = "src/main.rs"
+
+[dependencies]
+ab_engine.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen.workspace = true
