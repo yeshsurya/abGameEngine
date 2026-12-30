@@ -415,6 +415,7 @@ fn map_key(code: WinitKey) -> Option<KeyCode> {
         WinitKey::KeyQ => Some(KeyCode::Q),
         WinitKey::KeyE => Some(KeyCode::E),
         WinitKey::KeyR => Some(KeyCode::R),
+        WinitKey::KeyP => Some(KeyCode::P),
         WinitKey::ArrowUp => Some(KeyCode::Up),
         WinitKey::ArrowDown => Some(KeyCode::Down),
         WinitKey::ArrowLeft => Some(KeyCode::Left),
@@ -429,6 +430,50 @@ fn map_key(code: WinitKey) -> Option<KeyCode> {
         WinitKey::Digit3 => Some(KeyCode::Key3),
         _ => None,
     }
+}
+
+/// Steps a game for `frames` ticks without a window and returns the last frame as RGBA8 rows.
+///
+/// Every tick runs one `fixed_update` and one `update` at `1 / config.fixed_hz`, so output is
+/// deterministic for a given adapter. Intended for screenshots and visual regression tests.
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+pub fn capture_frame<G: Game>(
+    config: &AppConfig,
+    game: &mut G,
+    frames: u32,
+) -> Result<Vec<u8>, String> {
+    let mut renderer = pollster::block_on(Renderer::new_headless(
+        config.width,
+        config.height,
+        config.clear_color,
+    ))?;
+    let mut ctx = AppContext::new(config.width, config.height);
+    // Neutral pointer position, so pointer-driven motion is not biased toward a corner.
+    ctx.input.set_pointer_position(Vec2::new(
+        config.width as f32 * 0.5,
+        config.height as f32 * 0.5,
+    ));
+    ctx.input.end_frame();
+    game.init(&mut ctx);
+
+    let dt = 1.0 / config.fixed_hz.max(1.0);
+    for _ in 0..frames.max(1) {
+        ctx.frame_draw_items.clear();
+        ctx.human_draws.clear();
+        game.fixed_update(&mut ctx, dt);
+        ctx.elapsed += dt;
+        ctx.frame_count += 1;
+        game.update(&mut ctx, dt);
+        ctx.input.end_frame();
+    }
+
+    // `human_meshes` already holds the latest streamed vertices.
+    for mesh in &ctx.human_meshes {
+        renderer.upload_human_mesh(mesh);
+    }
+    let mut items = ctx.scene.collect_draw_items();
+    items.append(&mut ctx.frame_draw_items);
+    Ok(renderer.render_to_rgba(&ctx.camera, &items, &ctx.human_light_rig, &ctx.human_draws))
 }
 
 fn init_logging() {

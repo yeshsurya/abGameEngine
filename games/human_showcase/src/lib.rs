@@ -9,19 +9,23 @@
 //! - `Tab`           : Cycle lighting rigs
 //! - `Space` / Tap   : Cycle facial expressions (`Neutral` -> `WarmSmile` -> `Surprised` -> `Focused` -> `SpeakAh`)
 //! - `E`             : Toggle skin shader (`HumanSkin` Pre-Integrated SSS vs `StandardPbr` A/B comparison)
+//! - `P`             : Cycle facial proportions (measured average -> golden ratio -> neoclassical canon)
 //! - `R`             : Reset camera, lighting rig, and facial expression
 //! - Mouse/Touch Drag: Orbit camera smoothly around the bust
 //! - Mouse Wheel     : Zoom from portrait view into macro eye & skin-pore close-up
 
 pub mod bust_builder;
+pub mod hair_groom;
 
 use ab_engine::animation::{
     compute_look_at_rotation, FacialExpression, FacialRig, MorphTarget, Pose, Skeleton,
 };
 use ab_engine::prelude::*;
 use ab_engine::render::pbr_human::{
-    HumanDrawCall, HumanLightRig, HumanMaterial, HumanMeshData, ShaderMode, SkinnedVertex,
+    HumanDrawCall, HumanLightRig, HumanMaterial, ShaderMode, SkinnedVertex,
 };
+
+use hair_groom::{chain_rest_point, CHAIN_FREE_POINTS, HAIR_BONES, HAIR_CHAINS};
 
 use bust_builder::{
     HumanBustAssets, HEAD_PIVOT_POS, JOINT_CHEST, JOINT_HEAD, JOINT_JAW, JOINT_LEFT_EYE,
@@ -30,11 +34,11 @@ use bust_builder::{
 
 const DEFAULT_CAMERA_YAW: f32 = 0.24;
 const DEFAULT_CAMERA_PITCH: f32 = 0.08;
-const DEFAULT_CAMERA_DISTANCE: f32 = 1.48;
-const CAMERA_TARGET_BASE: Vec3 = Vec3::new(0.0, 0.24, 0.02);
+const DEFAULT_CAMERA_DISTANCE: f32 = 1.22;
+const CAMERA_TARGET_BASE: Vec3 = Vec3::new(0.0, 0.26, 0.02);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LightingPreset {
+pub enum LightingPreset {
     StudioPortrait,
     GoldenHour,
     CoolScifi,
@@ -76,16 +80,10 @@ fn next_expression(expr: FacialExpression) -> FacialExpression {
     }
 }
 
-/// Metadata for a dynamic XPBD hair lock anchored to the head joint.
-struct DynamicHairStrand {
-    particle_indices: Vec<usize>,
-    /// Root offset relative to the head joint pivot in bind pose.
-    root_local_to_head: Vec3,
-    /// Outward hint direction for ribbon orientation.
-    side_sign: f32,
-    base_width: f32,
-    thickness: f32,
-}
+/// Linear hair fiber color (dark brown).
+const HAIR_COLOR: [f32; 3] = [0.085, 0.038, 0.018];
+/// Fraction of the way back to its styled shape a chain point moves each tick, root to tip.
+const HAIR_SHAPE_STIFFNESS: [f32; CHAIN_FREE_POINTS] = [0.16, 0.09, 0.06, 0.045];
 
 pub struct HumanShowcaseGame {
     // Registered GPU human mesh handles
@@ -93,7 +91,8 @@ pub struct HumanShowcaseGame {
     left_eye_mesh_id: Option<usize>,
     right_eye_mesh_id: Option<usize>,
     hair_mesh_id: Option<usize>,
-    dynamic_hair_mesh_id: Option<usize>,
+    scalp_mesh_id: Option<usize>,
+    facial_hair_mesh_id: Option<usize>,
     pedestal_mesh_id: Option<usize>,
 
     // CPU-side head mesh data for real-time FACS blendshape evaluation
@@ -104,6 +103,14 @@ pub struct HumanShowcaseGame {
     morphed_normals: Vec<Vec3>,
     morphed_head_vertices: Vec<SkinnedVertex>,
     morph_targets: Vec<MorphTarget>,
+    /// Live weight of each `ProportionStandard::ALL` morph, easing toward `proportions`.
+    /// These morphs follow the facial expression morphs in `morph_targets`.
+    proportion_weights: [f32; ProportionStandard::ALL.len()],
+    proportions: ProportionStandard,
+    eye_offsets: [[Vec3; 2]; ProportionStandard::ALL.len()],
+    base_facial_hair: Vec<SkinnedVertex>,
+    morphed_facial_hair: Vec<SkinnedVertex>,
+    facial_hair_morphs: Vec<MorphTarget>,
 
     // Skeletal & facial animation state
     skeleton: Skeleton,
@@ -115,10 +122,9 @@ pub struct HumanShowcaseGame {
     smoothed_left_eye_rot: Quat,
     smoothed_right_eye_rot: Quat,
 
-    // Dynamic XPBD side hair locks driven by studio breeze
+    // XPBD chains that drive every hair strand through the bone palette.
+    // Particles are laid out chain by chain, root first.
     hair_pbd: PbdSystem,
-    hair_strands: Vec<DynamicHairStrand>,
-    dynamic_hair_vertices: Vec<SkinnedVertex>,
 
     // Interactive lighting, shader A/B toggle, and portrait orbit camera
     lighting: LightingPreset,
@@ -136,7 +142,8 @@ impl Default for HumanShowcaseGame {
             left_eye_mesh_id: None,
             right_eye_mesh_id: None,
             hair_mesh_id: None,
-            dynamic_hair_mesh_id: None,
+            scalp_mesh_id: None,
+            facial_hair_mesh_id: None,
             pedestal_mesh_id: None,
             base_head_vertices: Vec::new(),
             base_head_positions: Vec::new(),
@@ -145,6 +152,12 @@ impl Default for HumanShowcaseGame {
             morphed_normals: Vec::new(),
             morphed_head_vertices: Vec::new(),
             morph_targets: Vec::new(),
+            proportion_weights: [1.0, 0.0, 0.0],
+            proportions: ProportionStandard::MeasuredAverage,
+            eye_offsets: Default::default(),
+            base_facial_hair: Vec::new(),
+            morphed_facial_hair: Vec::new(),
+            facial_hair_morphs: Vec::new(),
             skeleton: Skeleton::default(),
             pose: Pose::default(),
             facial_rig: FacialRig::new(Vec::new()),
@@ -154,8 +167,6 @@ impl Default for HumanShowcaseGame {
             smoothed_left_eye_rot: Quat::IDENTITY,
             smoothed_right_eye_rot: Quat::IDENTITY,
             hair_pbd: PbdSystem::new(0.18),
-            hair_strands: Vec::new(),
-            dynamic_hair_vertices: Vec::new(),
             lighting: LightingPreset::StudioPortrait,
             use_sss_skin: true,
             camera_yaw: DEFAULT_CAMERA_YAW,
@@ -167,191 +178,173 @@ impl Default for HumanShowcaseGame {
 }
 
 impl HumanShowcaseGame {
-    /// Initializes the XPBD physics simulation for flowing side hair locks and builds
-    /// the initial volumetric ribbon mesh topology.
-    fn setup_dynamic_hair(&mut self) -> HumanMeshData {
+    /// Starts the showcase from a specific view instead of the default portrait framing.
+    /// Used by the headless `capture` example.
+    pub fn with_view(
+        mut self,
+        yaw: f32,
+        pitch: f32,
+        distance: f32,
+        height_offset: f32,
+        lighting: LightingPreset,
+        expression: FacialExpression,
+    ) -> Self {
+        self.camera_yaw = yaw;
+        self.camera_pitch = pitch;
+        self.camera_distance = distance;
+        self.camera_target_offset.y = height_offset;
+        self.lighting = lighting;
+        self.expression = expression;
+        self
+    }
+
+    /// Builds the XPBD chains that carry the hair, in their styled rest shape.
+    fn setup_hair_chains(&mut self) {
         self.hair_pbd = PbdSystem::new(0.16);
         self.hair_pbd.gravity = Vec3::new(0.0, -4.6, 0.0);
-        self.hair_pbd.damping = 1.65;
+        self.hair_pbd.damping = 1.9;
         self.hair_pbd.substeps = 4;
         self.hair_pbd.constraint_iterations = 5;
         self.hair_pbd.enable_particle_collisions = false;
 
-        // Smooth anatomical proxy colliders so flowing hair drapes cleanly around cheeks & shoulders
-        self.hair_pbd.colliders.push(Collider::SolidSphere {
-            center: Vec3::new(0.0, 0.31, -0.005),
-            radius: 0.166,
-            restitution: 0.02,
-            friction: 0.30,
-        });
-        self.hair_pbd.colliders.push(Collider::SolidSphere {
-            center: Vec3::new(0.0, 0.04, -0.015),
-            radius: 0.112,
-            restitution: 0.02,
-            friction: 0.30,
-        });
-        self.hair_pbd.colliders.push(Collider::SolidSphere {
-            center: Vec3::new(0.21, -0.17, -0.01),
-            radius: 0.145,
-            restitution: 0.02,
-            friction: 0.30,
-        });
-        self.hair_pbd.colliders.push(Collider::SolidSphere {
-            center: Vec3::new(-0.21, -0.17, -0.01),
-            radius: 0.145,
-            restitution: 0.02,
-            friction: 0.30,
-        });
-
-        // Subtle studio air-current breeze to give flowing hair gentle living motion
+        // Light studio breeze for gentle living motion.
         self.hair_pbd.force_fields.push(ForceField::Wind {
             direction: Vec3::new(0.82, 0.08, 0.32),
-            strength: 0.90,
-            turbulence: 1.45,
+            strength: 0.55,
+            turbulence: 1.2,
         });
 
-        self.hair_strands.clear();
-        let hair_color = [0.11, 0.08, 0.06, 1.0];
-
-        // 6 flowing side-framing hair locks (3 left, 3 right) anchored near temples/parietals
-        let strand_configs: [(f32, f32, f32, f32, f32); 6] = [
-            // (side, z_anchor, y_anchor, length, width)
-            (1.0, 0.068, 0.455, 0.35, 0.036),
-            (1.0, 0.018, 0.465, 0.40, 0.040),
-            (1.0, -0.040, 0.455, 0.42, 0.042),
-            (-1.0, 0.068, 0.455, 0.35, 0.036),
-            (-1.0, 0.018, 0.465, 0.40, 0.040),
-            (-1.0, -0.040, 0.455, 0.42, 0.042),
-        ];
-
-        const SEGMENTS_PER_STRAND: usize = 6;
-        for &(side, z_anchor, y_anchor, length, width) in &strand_configs {
-            let root = Vec3::new(side * 0.168, y_anchor, z_anchor);
-            let tip = Vec3::new(side * 0.188, y_anchor - length, z_anchor - 0.028);
+        for chain in 0..HAIR_CHAINS {
             let indices = self.hair_pbd.spawn_rope(
-                root,
-                tip,
-                SEGMENTS_PER_STRAND,
-                0.014,
-                0.00025,
+                chain_rest_point(chain, 0),
+                chain_rest_point(chain, CHAIN_FREE_POINTS),
+                CHAIN_FREE_POINTS,
+                0.012,
+                0.0001,
                 true,
-                hair_color,
+                [0.0; 4],
             );
-            // Add subtle bending resistance between skip-1 neighbors so strands keep silky curvature
-            for k in 0..(indices.len().saturating_sub(2)) {
+            for pair in indices.windows(3) {
                 self.hair_pbd
-                    .add_distance_constraint(indices[k], indices[k + 2], 0.004);
+                    .add_distance_constraint(pair[0], pair[2], 0.004);
             }
-            self.hair_strands.push(DynamicHairStrand {
-                particle_indices: indices,
-                root_local_to_head: root - HEAD_PIVOT_POS,
-                side_sign: side,
-                base_width: width,
-                thickness: 0.014,
-            });
-        }
-
-        // Build static topology indices and initial vertex buffer for all dynamic hair ribbons
-        let mut indices = Vec::new();
-        let mut base_vert = 0u32;
-        for strand in &self.hair_strands {
-            let steps = strand.particle_indices.len();
-            for i in 0..(steps - 1) {
-                let r0 = base_vert + (i * 4) as u32;
-                let r1 = base_vert + ((i + 1) * 4) as u32;
-                for k in 0..4u32 {
-                    let k_next = (k + 1) % 4;
-                    let a = r0 + k;
-                    let b = r1 + k;
-                    let c = r1 + k_next;
-                    let d = r0 + k_next;
-                    // CCW outward winding matching bust_builder::append_hair_ribbon
-                    indices.extend_from_slice(&[a, c, b, a, d, c]);
-                }
-            }
-            base_vert += (steps * 4) as u32;
-        }
-
-        self.rebuild_dynamic_hair_vertices();
-        HumanMeshData {
-            vertices: self.dynamic_hair_vertices.clone(),
-            indices,
         }
     }
 
-    /// Recomputes world-space volumetric ribbon vertices and strand-aligned Kajiya-Kay tangents
-    /// from the live XPBD particle positions.
-    fn rebuild_dynamic_hair_vertices(&mut self) {
-        self.dynamic_hair_vertices.clear();
+    /// Head, neck and shoulder proxies, posed from the current skin matrices.
+    fn update_hair_colliders(&mut self, skin: &[Mat4]) {
+        let capsule = |joint: usize, a: Vec3, b: Vec3, radius: f32| Collider::Capsule {
+            a: skin[joint].transform_point3(a),
+            b: skin[joint].transform_point3(b),
+            radius,
+            restitution: 0.0,
+            friction: 0.3,
+        };
+        self.hair_pbd.colliders = vec![
+            capsule(
+                JOINT_HEAD,
+                Vec3::new(0.0, 0.40, -0.02),
+                Vec3::new(0.0, 0.31, -0.02),
+                0.150,
+            ),
+            capsule(
+                JOINT_NECK,
+                Vec3::new(0.0, 0.14, -0.02),
+                Vec3::new(0.0, 0.02, -0.02),
+                0.108,
+            ),
+            capsule(
+                JOINT_CHEST,
+                Vec3::new(-0.26, -0.125, -0.015),
+                Vec3::new(0.26, -0.125, -0.015),
+                0.105,
+            ),
+        ];
+    }
 
-        for (si, strand) in self.hair_strands.iter().enumerate() {
-            let steps = strand.particle_indices.len();
-            let up_hint = Vec3::new(strand.side_sign, 0.12, 0.18).normalize_or_zero();
-            let u_off = si as f32 * 0.19;
+    /// Advances the hair chains one fixed tick against the current head pose.
+    fn step_hair(&mut self, dt: f32) {
+        let skin = self.skeleton.compute_skin_matrices(&self.pose);
+        let Some(&head) = skin.get(JOINT_HEAD) else {
+            return;
+        };
+        self.update_hair_colliders(&skin);
 
-            for i in 0..steps {
-                let t = i as f32 / (steps - 1) as f32;
-                let p = self.hair_pbd.particles[strand.particle_indices[i]].position;
-                let p_prev = if i > 0 {
-                    self.hair_pbd.particles[strand.particle_indices[i - 1]].position
-                } else {
-                    p
-                };
-                let p_next = if i + 1 < steps {
-                    self.hair_pbd.particles[strand.particle_indices[i + 1]].position
-                } else {
-                    p
-                };
-
-                let mut strand_dir = (p_next - p_prev).normalize_or_zero();
-                if strand_dir.length_squared() < 1e-4 {
-                    strand_dir = -Vec3::Y;
-                }
-
-                let mut side = strand_dir.cross(up_hint).normalize_or_zero();
-                if side.length_squared() < 1e-4 {
-                    side = strand_dir.cross(Vec3::Z).normalize_or_zero();
-                }
-                let outward = side.cross(strand_dir).normalize_or_zero();
-
-                let taper = (1.0 - t * 0.88).max(0.10);
-                let hw = strand.base_width * 0.5 * taper;
-                let ht = strand.thickness * 0.5 * taper;
-
-                let ring = [
-                    (outward * ht, outward, 0.5),
-                    (side * hw, side, 1.0),
-                    (-outward * ht, -outward, 0.5),
-                    (-side * hw, -side, 0.0),
-                ];
-
-                for (off, nrm, u_local) in ring {
-                    let vp = p + off;
-                    let n = nrm.normalize_or_zero();
-                    // Align tangent across strand so bitangent `b = cross(n, t)` follows strand flow
-                    let flow = (strand_dir - n * n.dot(strand_dir)).normalize_or_zero();
-                    let tan = flow.cross(n).normalize_or_zero();
-                    let tan = if tan.length_squared() < 1e-4 {
-                        side
-                    } else {
-                        tan
-                    };
-                    self.dynamic_hair_vertices.push(SkinnedVertex {
-                        position: vp.to_array(),
-                        normal: n.to_array(),
-                        tangent: [tan.x, tan.y, tan.z, 1.0],
-                        uv: [(u_off + u_local * 0.25).fract(), t],
-                        joints: [0, 0, 0, 0],
-                        weights: [1.0, 0.0, 0.0, 0.0],
-                    });
-                }
+        let points = CHAIN_FREE_POINTS + 1;
+        for (i, p) in self.hair_pbd.particles.iter_mut().enumerate() {
+            let (chain, k) = (i / points, i % points);
+            let styled = head.transform_point3(chain_rest_point(chain, k));
+            if k == 0 {
+                p.position = styled;
+                p.prev_position = styled;
+            } else {
+                p.position = p.position.lerp(styled, HAIR_SHAPE_STIFFNESS[k - 1]);
             }
         }
+        self.hair_pbd.step(dt);
+    }
+
+    /// Converts chain positions into the palette expected by `hair_groom::build_hair_strands`.
+    fn hair_bone_matrices(&self, head: Mat4) -> Vec<Mat4> {
+        let (_, head_rot, _) = head.to_scale_rotation_translation();
+        let mut bones = Vec::with_capacity(HAIR_BONES);
+        bones.push(head);
+        let points = CHAIN_FREE_POINTS + 1;
+        for (chain, particles) in self.hair_pbd.particles.chunks_exact(points).enumerate() {
+            for k in 1..points {
+                let rest = chain_rest_point(chain, k);
+                let rest_dir = head_rot * (rest - chain_rest_point(chain, k - 1)).normalize();
+                let dir = (particles[k].position - particles[k - 1].position)
+                    .try_normalize()
+                    .unwrap_or(rest_dir);
+                let rotation = Quat::from_rotation_arc(rest_dir, dir) * head_rot;
+                bones.push(
+                    Mat4::from_rotation_translation(rotation, particles[k].position)
+                        * Mat4::from_translation(-rest),
+                );
+            }
+        }
+        bones
+    }
+
+    /// Starts with the given facial proportions.
+    pub fn with_proportions(mut self, standard: ProportionStandard) -> Self {
+        self.proportions = standard;
+        self.proportion_weights = ProportionStandard::ALL.map(|s| f32::from(u8::from(s == standard)));
+        self
+    }
+
+    fn cycle_proportions(&mut self) {
+        let all = ProportionStandard::ALL;
+        let current = all.iter().position(|s| *s == self.proportions).unwrap_or(0);
+        self.proportions = all[(current + 1) % all.len()];
+        let fitted = self.proportions.fit(&bust_builder::face_landmarks());
+        ab_engine::log::info!("HumanShowcase Proportions -> {}", self.proportions.label());
+        for ratio in self.proportions.measure(&fitted) {
+            ab_engine::log::info!(
+                "  {:<36} {:.3} (target {:.3}, {:+.1}%)",
+                ratio.name,
+                ratio.measured,
+                ratio.target,
+                ratio.deviation() * 100.0
+            );
+        }
+    }
+
+    /// Weights for `morph_targets`: facial expression first, then proportions.
+    fn morph_weights(&self) -> Vec<f32> {
+        let mut weights = self.facial_rig.weights.clone();
+        weights.extend(self.proportion_weights);
+        weights
     }
 
     fn apply_lighting(&mut self, ctx: &mut AppContext, preset: LightingPreset) {
         self.lighting = preset;
-        ctx.set_human_light_rig(preset.to_rig());
+        let mut rig = preset.to_rig();
+        // The bust is small: concentrate shadow map resolution on it.
+        rig.shadow_focus = Vec3::new(0.0, 0.05, 0.0);
+        rig.shadow_extent = 0.95;
+        ctx.set_human_light_rig(rig);
         ab_engine::log::info!("HumanShowcase Lighting -> {}", preset.label());
     }
 
@@ -448,6 +441,12 @@ impl HumanShowcaseGame {
         self.pose.local_transforms[JOINT_NECK].rotation = self.smoothed_neck_rot;
         self.pose.local_transforms[JOINT_HEAD].rotation = self.smoothed_head_rot;
 
+        // Eyeballs follow the reshaped sockets.
+        for (offsets, &weight) in self.eye_offsets.iter().zip(&self.proportion_weights) {
+            self.pose.local_transforms[JOINT_LEFT_EYE].position += offsets[0] * weight;
+            self.pose.local_transforms[JOINT_RIGHT_EYE].position += offsets[1] * weight;
+        }
+
         // 3. Synchronize anatomical jaw rotation with the live FACS `jaw_open` weight
         let jaw_open = self.facial_rig.get_weight("jaw_open");
         self.pose.local_transforms[JOINT_JAW].rotation = Quat::from_rotation_x(jaw_open * 0.16);
@@ -498,11 +497,12 @@ impl HumanShowcaseGame {
 
     /// Evaluates active FACS blendshapes onto the head bust vertices and uploads them to the GPU.
     fn update_morphed_head_mesh(&mut self, ctx: &mut AppContext) {
+        let weights = self.morph_weights();
         FacialRig::apply_morphs(
             &self.base_head_positions,
             &self.base_head_normals,
             &self.morph_targets,
-            &self.facial_rig.weights,
+            &weights,
             &mut self.morphed_positions,
             &mut self.morphed_normals,
         );
@@ -525,11 +525,29 @@ impl HumanShowcaseGame {
             let v = &mut self.morphed_head_vertices[i];
             v.position = p.to_array();
             v.normal = n.to_array();
-            v.tangent = [t.x, t.y, t.z, 1.0];
+            v.tangent = [t.x, t.y, t.z, v.tangent[3]];
         }
 
         if let Some(head_id) = self.head_mesh_id {
             ctx.update_human_mesh_vertices(head_id, &self.morphed_head_vertices);
+        }
+
+        // Brows and lashes ride on the same shapes. Only positions change.
+        self.morphed_facial_hair.clone_from(&self.base_facial_hair);
+        for (target, &weight) in self.facial_hair_morphs.iter().zip(&weights) {
+            if weight.abs() < 1e-4 {
+                continue;
+            }
+            for (v, delta) in self
+                .morphed_facial_hair
+                .iter_mut()
+                .zip(&target.position_deltas)
+            {
+                v.position = (Vec3::from(v.position) + *delta * weight).to_array();
+            }
+        }
+        if let Some(id) = self.facial_hair_mesh_id {
+            ctx.update_human_mesh_vertices(id, &self.morphed_facial_hair);
         }
     }
 }
@@ -567,6 +585,8 @@ impl Game for HumanShowcaseGame {
             .map(|m| m.name.clone())
             .collect();
         self.morph_targets = assets.morph_targets;
+        self.morph_targets.extend(assets.proportion_morphs);
+        self.eye_offsets = assets.eye_offsets;
         self.skeleton = assets.skeleton;
         self.pose = self.skeleton.rest_pose();
         self.facial_rig = FacialRig::new(target_names);
@@ -579,11 +599,14 @@ impl Game for HumanShowcaseGame {
         self.hair_mesh_id = Some(ctx.register_human_mesh(&assets.hair));
         self.pedestal_mesh_id = Some(ctx.register_human_mesh(&assets.pedestal));
 
-        let dyn_hair_mesh = self.setup_dynamic_hair();
-        self.dynamic_hair_mesh_id = Some(ctx.register_human_mesh(&dyn_hair_mesh));
+        self.scalp_mesh_id = Some(ctx.register_human_mesh(&assets.scalp_cap));
+        self.facial_hair_mesh_id = Some(ctx.register_human_mesh(&assets.facial_hair));
+        self.base_facial_hair = assets.facial_hair.vertices;
+        self.facial_hair_morphs = assets.facial_hair_morphs;
+        self.setup_hair_chains();
 
-        // Apply initial 3-point Studio Portrait lighting rig & camera framing
-        self.apply_lighting(ctx, LightingPreset::StudioPortrait);
+        // Apply initial 3-point lighting rig & camera framing
+        self.apply_lighting(ctx, self.lighting);
         ctx.camera.set_orbit(
             CAMERA_TARGET_BASE,
             self.camera_distance,
@@ -592,25 +615,12 @@ impl Game for HumanShowcaseGame {
         );
 
         ab_engine::log::info!(
-            "HumanShowcase Ready | 1/2/3: Lighting | Space/Tap: Expression | E: SSS vs PBR | R: Reset | Drag/Scroll: Orbit/Zoom"
+            "HumanShowcase Ready | 1/2/3: Lighting | Space/Tap: Expression | E: SSS vs PBR | P: Proportions | R: Reset | Drag/Scroll: Orbit/Zoom"
         );
     }
 
     fn fixed_update(&mut self, _ctx: &mut AppContext, dt: f32) {
-        // Keep XPBD hair roots anchored smoothly to the animated head joint transform
-        if !self.skeleton.joints.is_empty() && !self.pose.local_transforms.is_empty() {
-            let world_mats = self.skeleton.compute_world_matrices(&self.pose);
-            if let Some(&head_world) = world_mats.get(JOINT_HEAD) {
-                for strand in &self.hair_strands {
-                    if let Some(&root_idx) = strand.particle_indices.first() {
-                        let anchored = head_world.transform_point3(strand.root_local_to_head);
-                        self.hair_pbd.particles[root_idx].position = anchored;
-                        self.hair_pbd.particles[root_idx].prev_position = anchored;
-                    }
-                }
-            }
-        }
-        self.hair_pbd.step(dt);
+        self.step_hair(dt);
     }
 
     fn update(&mut self, ctx: &mut AppContext, dt: f32) {
@@ -642,6 +652,15 @@ impl Game for HumanShowcaseGame {
             );
         }
 
+        if ctx.input.is_key_just_pressed(KeyCode::P) {
+            self.cycle_proportions();
+        }
+        let ease = 1.0 - (-dt * 6.0).exp();
+        for (weight, standard) in self.proportion_weights.iter_mut().zip(ProportionStandard::ALL) {
+            let target = f32::from(u8::from(standard == self.proportions));
+            *weight += (target - *weight) * ease;
+        }
+
         if ctx.input.is_key_just_pressed(KeyCode::R) {
             self.reset_view_and_state(ctx);
         }
@@ -652,11 +671,6 @@ impl Game for HumanShowcaseGame {
         self.facial_rig.update_procedural_life(dt);
         self.update_skeletal_pose(ctx, dt);
         self.update_morphed_head_mesh(ctx);
-
-        self.rebuild_dynamic_hair_vertices();
-        if let Some(dyn_hair_id) = self.dynamic_hair_mesh_id {
-            ctx.update_human_mesh_vertices(dyn_hair_id, &self.dynamic_hair_vertices);
-        }
 
         let skin_matrices = self.skeleton.compute_skin_matrices(&self.pose);
 
@@ -692,22 +706,33 @@ impl Game for HumanShowcaseGame {
             });
         }
 
-        let hair_mat = HumanMaterial::hair();
+        if let Some(scalp_id) = self.scalp_mesh_id {
+            let mut scalp_mat = HumanMaterial::standard([0.030, 0.017, 0.011, 1.0]);
+            scalp_mat.roughness = 0.95;
+            ctx.submit_human_draw(HumanDrawCall {
+                mesh_id: scalp_id,
+                model: Mat4::IDENTITY,
+                material: scalp_mat,
+                bone_matrices: skin_matrices.clone(),
+            });
+        }
+
+        if let Some(id) = self.facial_hair_mesh_id {
+            ctx.submit_human_draw(HumanDrawCall {
+                mesh_id: id,
+                model: Mat4::IDENTITY,
+                material: HumanMaterial::hair_strands(HAIR_COLOR.map(|c| c * 0.65)),
+                bone_matrices: skin_matrices.clone(),
+            });
+        }
+
+        // Drawn last among the head parts, so skin already in the depth buffer rejects hidden strands.
         if let Some(hair_id) = self.hair_mesh_id {
             ctx.submit_human_draw(HumanDrawCall {
                 mesh_id: hair_id,
                 model: Mat4::IDENTITY,
-                material: hair_mat,
-                bone_matrices: skin_matrices,
-            });
-        }
-
-        if let Some(dyn_hair_id) = self.dynamic_hair_mesh_id {
-            ctx.submit_human_draw(HumanDrawCall {
-                mesh_id: dyn_hair_id,
-                model: Mat4::IDENTITY,
-                material: hair_mat,
-                bone_matrices: Vec::new(),
+                material: HumanMaterial::hair_strands(HAIR_COLOR),
+                bone_matrices: self.hair_bone_matrices(skin_matrices[JOINT_HEAD]),
             });
         }
 
@@ -727,7 +752,7 @@ impl Game for HumanShowcaseGame {
 
 pub fn app_config() -> AppConfig {
     AppConfig {
-        title: "abGameEngine — Photorealistic Human Showcase (1/2/3: Light | Space: Expression | E: SSS/PBR | R: Reset)"
+        title: "abGameEngine — Photorealistic Human Showcase (1/2/3: Light | Space: Expression | E: SSS/PBR | P: Proportions | R: Reset)"
             .to_string(),
         width: 1280,
         height: 720,

@@ -8,9 +8,13 @@
 
 use std::f32::consts::PI;
 
-use ab_engine::animation::{Joint, MorphTarget, Skeleton};
+use ab_engine::animation::{
+    FaceLandmarks, Joint, LandmarkWarp, MorphTarget, ProportionStandard, Skeleton,
+};
 use ab_engine::prelude::*;
 use ab_engine::render::pbr_human::{HumanMeshData, SkinnedVertex};
+
+use crate::hair_groom::{build_facial_hair, build_hair_strands, build_scalp_cap, HeadSurface};
 
 // --- Skeleton Joint Indices ---
 pub const JOINT_CHEST: usize = 0;
@@ -21,22 +25,42 @@ pub const JOINT_LEFT_EYE: usize = 4;
 pub const JOINT_RIGHT_EYE: usize = 5;
 
 // --- Shared Anatomical Landmark Coordinates (World Bind Pose) ---
-pub const CHEST_POS: Vec3 = Vec3::new(0.0, -0.22, -0.02);
-pub const NECK_POS: Vec3 = Vec3::new(0.0, -0.06, -0.01);
+pub const CHEST_POS: Vec3 = Vec3::new(0.0, -0.15, -0.02);
+pub const NECK_POS: Vec3 = Vec3::new(0.0, 0.015, -0.015);
 pub const HEAD_PIVOT_POS: Vec3 = Vec3::new(0.0, 0.14, 0.0);
 pub const JAW_PIVOT_POS: Vec3 = Vec3::new(0.0, 0.245, 0.015);
-pub const LEFT_EYE_POS: Vec3 = Vec3::new(0.064, 0.340, 0.140);
-pub const RIGHT_EYE_POS: Vec3 = Vec3::new(-0.064, 0.340, 0.140);
-pub const EYE_RADIUS: f32 = 0.029;
+pub const LEFT_EYE_POS: Vec3 = Vec3::new(0.064, 0.340, 0.1140);
+pub const RIGHT_EYE_POS: Vec3 = Vec3::new(-0.064, 0.340, 0.1140);
+pub const EYE_RADIUS: f32 = 0.0280;
+/// Eyelids are a shell this far outside the eyeball.
+const LID_RADIUS: f32 = EYE_RADIUS + 0.0034;
+/// Half width of the eye opening.
+pub(crate) const LID_HALF_WIDTH: f32 = 0.0285;
+
 pub const PEDESTAL_TOP_Y: f32 = -0.355;
+/// Neck height range: from under the jaw down to the notch between the collarbones.
+const NECK_TOP_Y: f32 = 0.118;
+const SHOULDER_Y: f32 = 0.002;
+/// Where the collarbone notch sits in the original sculpt's coordinates.
+const SCULPT_SHOULDER_Y: f32 = -0.092;
 
 /// Complete bundle of procedural meshes, morph targets, and skeleton for the human bust.
 pub struct HumanBustAssets {
     pub head_bust: HumanMeshData,
     pub morph_targets: Vec<MorphTarget>,
+    /// One reshaping blendshape per [`ProportionStandard::ALL`] entry, for the head mesh.
+    pub proportion_morphs: Vec<MorphTarget>,
     pub left_eye: HumanMeshData,
     pub right_eye: HumanMeshData,
+    /// `[left, right]` eyeball shift for each proportion standard at full weight.
+    pub eye_offsets: [[Vec3; 2]; ProportionStandard::ALL.len()],
+    /// Strand hair, skinned to the simulated chain palette (see `hair_groom`).
     pub hair: HumanMeshData,
+    pub scalp_cap: HumanMeshData,
+    /// Eyebrow and eyelash strands, skinned to the body skeleton.
+    pub facial_hair: HumanMeshData,
+    /// `morph_targets` followed by `proportion_morphs`, sampled at each facial strand's root.
+    pub facial_hair_morphs: Vec<MorphTarget>,
     pub pedestal: HumanMeshData,
     pub skeleton: Skeleton,
 }
@@ -45,18 +69,42 @@ impl HumanBustAssets {
     pub fn build() -> Self {
         let head_bust = build_head_bust_mesh();
         let morph_targets = build_facial_morph_targets(&head_bust);
+        let warps = ProportionStandard::ALL.map(proportion_warp);
+        let bake = |mesh: &HumanMeshData| -> Vec<MorphTarget> {
+            let positions: Vec<Vec3> = mesh.vertices.iter().map(|v| v.position.into()).collect();
+            let normals: Vec<Vec3> = mesh.vertices.iter().map(|v| v.normal.into()).collect();
+            ProportionStandard::ALL
+                .iter()
+                .zip(&warps)
+                .map(|(standard, warp)| warp.morph_target(standard.label(), &positions, &normals))
+                .collect()
+        };
+        let proportion_morphs = bake(&head_bust);
+        let eye_offsets = std::array::from_fn(|i| {
+            [LEFT_EYE_POS, RIGHT_EYE_POS].map(|eye| warps[i].displacement(eye))
+        });
         let left_eye = build_eye_mesh(true);
         let right_eye = build_eye_mesh(false);
-        let hair = build_hair_mesh();
+        let surface = HeadSurface::build();
+        let hair = build_hair_strands(&surface);
+        let scalp_cap = build_scalp_cap(&surface);
+        let (facial_hair, roots) = build_facial_hair();
+        let mut facial_hair_morphs = build_facial_morph_targets(&roots);
+        facial_hair_morphs.extend(bake(&roots));
         let pedestal = build_pedestal_mesh();
         let skeleton = build_human_skeleton();
 
         Self {
             head_bust,
             morph_targets,
+            proportion_morphs,
+            eye_offsets,
             left_eye,
             right_eye,
             hair,
+            scalp_cap,
+            facial_hair,
+            facial_hair_morphs,
             pedestal,
             skeleton,
         }
@@ -64,7 +112,7 @@ impl HumanBustAssets {
 }
 
 #[inline]
-fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+pub(crate) fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
@@ -80,6 +128,134 @@ fn gauss2(dx: f32, sx: f32, dy: f32, sy: f32) -> f32 {
     let ux = dx / sx;
     let uy = dy / sy;
     (-(ux * ux + uy * uy)).exp()
+}
+
+/// Polynomial smooth maximum; `k` is the width of the blended region.
+#[inline]
+fn smooth_max(a: f32, b: f32, k: f32) -> f32 {
+    let h = (0.5 + 0.5 * (b - a) / k).clamp(0.0, 1.0);
+    a + (b - a) * h + k * h * (1.0 - h)
+}
+
+/// Opening of the eyelids at horizontal offset `ex` (positive = toward the temple), as
+/// `(lower, upper)` heights relative to the eye center.
+fn eyelid_opening(ex: f32) -> (f32, f32) {
+    let u = (ex / LID_HALF_WIDTH).clamp(-1.0, 1.0);
+    let arch = (1.0 - u * u).max(0.0);
+    // The outer corner sits slightly higher; the upper lid peaks toward the nose.
+    let cant = 0.09 * ex;
+    (
+        cant - 0.0092 * arch.powf(0.75) * (1.0 + 0.15 * u),
+        cant + 0.0108 * arch.powf(0.60) * (1.0 - 0.12 * u),
+    )
+}
+
+/// Front surface of the eyelid shell, or `None` outside it.
+fn eyelid_shell_z(ex: f32, ey: f32) -> Option<f32> {
+    let r2 = LID_RADIUS * LID_RADIUS - ex * ex - ey * ey;
+    (r2 > 0.0).then(|| LEFT_EYE_POS.z + r2.sqrt())
+}
+
+/// Point of the upper (`t = 1`) or lower (`t = 0`) lid margin on the character's left eye.
+pub(crate) fn eyelid_margin(ex: f32, t: f32) -> Vec3 {
+    let (lo, hi) = eyelid_opening(ex);
+    let ey = lo + (hi - lo) * t;
+    let z = eyelid_shell_z(ex, ey).unwrap_or(LEFT_EYE_POS.z);
+    Vec3::new(LEFT_EYE_POS.x + ex, LEFT_EYE_POS.y + ey, z)
+}
+
+/// Center height of the eyebrow at distance `ax` from the midline.
+pub(crate) fn brow_center_y(ax: f32) -> f32 {
+    0.3835 + 0.0105 * gauss(ax - 0.080, 0.034) - 0.004 * gauss(ax, 0.030)
+        - 0.010 * smoothstep(0.090, 0.120, ax)
+}
+
+/// Sculpted surface point on the front of the face above a given `x`, `y`.
+pub(crate) fn face_front_point(x: f32, y: f32) -> Vec3 {
+    let (mut lo, mut hi) = (0.0, 1.45);
+    for _ in 0..24 {
+        let mid = 0.5 * (lo + hi);
+        if eval_bust_point(y, mid, false, false).x < x.abs() {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let p = eval_bust_point(y, lo, false, false);
+    Vec3::new(if x < 0.0 { -p.x } else { p.x }, p.y, p.z)
+}
+
+/// Neck girth at mid height.
+fn neck_circumference() -> f32 {
+    let at = |i: usize| eval_bust_point(0.065, i as f32 / 128.0 * 2.0 * PI, false, false);
+    (0..128).map(|i| at(i).distance(at(i + 1))).sum()
+}
+
+/// Proportion landmarks of the sculpted head.
+pub fn face_landmarks() -> FaceLandmarks {
+    let pair = |p: Vec3| [p, Vec3::new(-p.x, p.y, p.z)];
+    let on_face = |x: f32, y: f32| {
+        let p = face_front_point(x, y);
+        Vec3::new(p.x, y, p.z)
+    };
+    // Cheekbones: side of the face just in front of the ears.
+    let cheekbone = (0..200)
+        .map(|i| eval_bust_point(0.300, i as f32 * 0.0075, false, false))
+        .take_while(|p| p.z > 0.035)
+        .last()
+        .unwrap_or(Vec3::new(0.14, 0.300, 0.035));
+    FaceLandmarks {
+        vertex: Vec3::new(0.0, 0.558, -0.012),
+        hairline: on_face(0.0, 0.468),
+        sellion: on_face(0.0, 0.360),
+        subnasale: on_face(0.0, 0.246),
+        stomion: on_face(0.0, 0.214),
+        menton: on_face(0.0, 0.122),
+        pupils: pair(LEFT_EYE_POS + Vec3::Z * EYE_RADIUS),
+        inner_eye: pair(eyelid_margin(-LID_HALF_WIDTH, 0.5)),
+        outer_eye: pair(eyelid_margin(LID_HALF_WIDTH, 0.5)),
+        nose_wings: pair(on_face(0.034, 0.2605)),
+        mouth_corners: pair(on_face(0.050, 0.210)),
+        cheekbones: pair(cheekbone),
+        neck_pit: on_face(0.0, SHOULDER_Y),
+        neck_circumference: neck_circumference(),
+    }
+}
+
+/// Warp reshaping the sculpted face to a proportion standard. Eyeballs move with their
+/// lids, and lips as a block.
+pub fn proportion_warp(standard: ProportionStandard) -> LandmarkWarp {
+    let from = face_landmarks();
+    let blocks = [
+        (LEFT_EYE_POS, LID_RADIUS),
+        (RIGHT_EYE_POS, LID_RADIUS),
+        // Lips keep their thickness when the mouth moves.
+        (from.stomion, 0.015),
+    ];
+    LandmarkWarp::between(&from, &standard.fit(&from), &blocks, 0.15)
+}
+
+/// Local blood-flow tint: lips strongest, then nose tip, cheeks, ears and lid margins.
+fn skin_redness(p: Vec3) -> f32 {
+    let ax = p.x.abs();
+    let front = smoothstep(0.03, 0.10, p.z);
+    let mouth_curve = -0.004 * (ax / 0.048).powi(2);
+    let ly = p.y - (0.214 + mouth_curve);
+    // Upper lip dips at the philtrum; both taper toward the corners.
+    let taper = (1.0 - (ax / 0.050).powi(2)).max(0.0).sqrt();
+    let top = (0.0135 + 0.0030 * gauss(ax - 0.012, 0.010) - 0.0012 * gauss(ax, 0.006)) * taper;
+    let bottom = -0.0190 * taper;
+    let lips = smoothstep(top + 0.0016, top - 0.0016, ly)
+        * smoothstep(bottom - 0.0022, bottom + 0.0022, ly)
+        * smoothstep(0.050, 0.045, ax);
+    let cheeks = 0.22 * gauss2(ax - 0.088, 0.034, p.y - 0.285, 0.030);
+    let nose = 0.10 * gauss2(ax, 0.030, p.y - 0.268, 0.018);
+    let (lo, hi) = eyelid_opening(ax - LEFT_EYE_POS.x);
+    let ey = p.y - LEFT_EYE_POS.y;
+    let rim = gauss(ey - hi, 0.004).max(gauss(ey - lo, 0.004));
+    let lids = 0.30 * rim * smoothstep(0.034, 0.024, (ax - LEFT_EYE_POS.x).abs());
+    let ears = 0.25 * smoothstep(0.150, 0.166, ax) * smoothstep(0.24, 0.27, p.y);
+    ((lips + cheeks + nose + lids) * front + ears).clamp(0.0, 1.0)
 }
 
 /// Builds the 6-joint anatomical human bust skeleton:
@@ -121,29 +297,51 @@ pub fn build_human_skeleton() -> Skeleton {
 fn bust_ring_y(r: usize, rings: usize) -> f32 {
     let t = r as f32 / rings as f32;
     // Piecewise monotonic curve from crown (+0.558) down to pedestal seat (-0.355).
-    if t <= 0.14 {
+    if t <= 0.10 {
         // Crown dome: cosine spacing for smooth pole cap
-        let u = t / 0.14;
+        let u = t / 0.10;
         let angle = u * (PI * 0.5);
         0.558 - (1.0 - angle.cos()) * 0.088
-    } else if t <= 0.64 {
-        // Face & jaw: high-density linear sweep from y = 0.470 down to y = 0.110
-        let u = (t - 0.14) / 0.50;
-        0.470 - u * 0.360
     } else if t <= 0.78 {
+        // Face & jaw: high-density linear sweep from y = 0.470 down to y = 0.110
+        let u = (t - 0.10) / 0.68;
+        0.470 - u * 0.360
+    } else if t <= 0.88 {
         // Submental curve & neck: y = 0.110 down to y = -0.075
-        let u = (t - 0.64) / 0.14;
+        let u = (t - 0.78) / 0.10;
         0.110 - u * 0.185
     } else {
         // Clavicles, shoulders, upper chest down to pedestal base y = -0.355
-        let u = (t - 0.78) / 0.22;
+        let u = (t - 0.88) / 0.12;
         -0.075 - u * 0.280
     }
 }
 
 /// Evaluates the sculpted 3D surface point of the human head, neck, and shoulders
 /// at ring height `y` and azimuth `theta` (`theta = 0` is dead-center front `+Z`).
-fn eval_bust_point(y: f32, theta: f32, is_top_pole: bool, is_bottom_pole: bool) -> Vec3 {
+pub(crate) fn eval_bust_point(y: f32, theta: f32, is_top_pole: bool, is_bottom_pole: bool) -> Vec3 {
+    // The sculpt below was authored with a longer neck; map heights so the shoulders sit higher.
+    let sculpt_y = if y > NECK_TOP_Y {
+        y
+    } else if y > SHOULDER_Y {
+        // Cubic Hermite segment matching the slopes on both sides, so no crease forms.
+        let h = NECK_TOP_Y - SHOULDER_Y;
+        let t = (y - SHOULDER_Y) / h;
+        let chest_slope = (SCULPT_SHOULDER_Y - PEDESTAL_TOP_Y) / (SHOULDER_Y - PEDESTAL_TOP_Y);
+        let u = 1.0 - t;
+        SCULPT_SHOULDER_Y * u * u * (1.0 + 2.0 * t)
+            + NECK_TOP_Y * t * t * (3.0 - 2.0 * t)
+            + h * chest_slope * t * u * u
+            - h * t * t * u
+    } else {
+        let t = (y - PEDESTAL_TOP_Y) / (SHOULDER_Y - PEDESTAL_TOP_Y);
+        PEDESTAL_TOP_Y + t * (SCULPT_SHOULDER_Y - PEDESTAL_TOP_Y)
+    };
+    let p = sculpt_bust_point(sculpt_y, theta, is_top_pole, is_bottom_pole);
+    p + Vec3::Y * (y - sculpt_y)
+}
+
+fn sculpt_bust_point(y: f32, theta: f32, is_top_pole: bool, is_bottom_pole: bool) -> Vec3 {
     if is_top_pole {
         return Vec3::new(0.0, 0.558, -0.012);
     }
@@ -159,23 +357,26 @@ fn eval_bust_point(y: f32, theta: f32, is_top_pole: bool, is_bottom_pole: bool) 
     // --- 1. Base Anatomical Silhouette (Head -> Neck -> Shoulders/Chest) ---
     // Head profile: y in [0.110, 0.558]
     let head_h = ((y - 0.315) / 0.243).clamp(-1.0, 1.0);
-    let dome = (1.0 - head_h * head_h).max(0.0).sqrt();
+    // Hold the jaw's radius below the chin; the neck blend takes over from there.
+    let profile_h = head_h.max(-0.83);
+    let dome = (1.0 - profile_h * profile_h).max(0.0).sqrt();
 
     // Cranial width widens at parietal eminence (y ~ 0.36), narrows gracefully down to jaw & chin
-    let jaw_taper = 1.0 - 0.54 * smoothstep(0.28, 0.115, y);
+    let jaw_taper = 1.0 - 0.42 * smoothstep(0.245, 0.105, y);
     let head_rx = (0.156 * dome.powf(0.72) * jaw_taper).max(0.002);
 
     // Front face depth vs fuller occipital back of skull
     let front_rz = (0.168 * dome.powf(0.68) * (1.0 - 0.18 * smoothstep(0.22, 0.115, y))).max(0.002);
     let back_rz = (0.194 * dome.powf(0.70) * (1.0 - 0.42 * smoothstep(0.26, 0.125, y))).max(0.002);
+    let back_rz = smooth_max(back_rz, 0.126 * smoothstep(0.225, 0.140, y), 0.024);
     let head_rz = front_rz * smoothstep(-0.2, 0.2, cos_t) + back_rz * (1.0 - smoothstep(-0.2, 0.2, cos_t));
     let head_zc = -0.010 * smoothstep(0.24, 0.48, y);
 
     // Neck profile: y in [-0.08, 0.14]
-    let neck_flare = 1.0 + 0.26 * smoothstep(0.02, -0.085, y);
-    let neck_rx = 0.096 * neck_flare;
-    let neck_rz = 0.104 * (1.0 + 0.18 * smoothstep(0.02, -0.085, y));
-    let neck_zc = -0.020 + 0.010 * smoothstep(0.08, -0.08, y);
+    let neck_flare = 1.0 + 0.42 * smoothstep(0.065, -0.095, y);
+    let neck_rx = 0.093 * neck_flare;
+    let neck_rz = 0.109 * (1.0 + 0.10 * smoothstep(0.02, -0.085, y));
+    let neck_zc = -0.034 + 0.016 * smoothstep(0.08, -0.08, y);
 
     // Shoulders & upper torso profile: y in [-0.355, -0.075]
     let shoulder_curve = smoothstep(-0.065, -0.175, y);
@@ -187,11 +388,14 @@ fn eval_bust_point(y: f32, theta: f32, is_top_pole: bool, is_bottom_pole: bool) 
     // Smooth blend weights between Head, Neck, and Chest along Y
     // Notice the front chin overhangs slightly lower than the back occipital base!
     let chin_drop = 0.042 * front_mask * gauss(sin_t, 0.65);
-    let w_head = smoothstep(0.085 - chin_drop, 0.165 - chin_drop * 0.5, y);
+    let w_head = smoothstep(0.062 - chin_drop, 0.158 - chin_drop * 0.5, y);
     let w_chest = smoothstep(-0.045, -0.135, y);
     let w_neck = (1.0 - w_head) * (1.0 - w_chest);
     let w_sum = (w_head + w_neck + w_chest).max(1e-4);
 
+    // The neck continues up behind the jaw, so the silhouette never pinches in below the ears.
+    let jaw_overlap = smoothstep(0.235, 0.120, y);
+    let head_rx = smooth_max(head_rx, neck_rx * jaw_overlap * 0.97, 0.024);
     let rx = (head_rx * w_head + neck_rx * w_neck + chest_rx * w_chest) / w_sum;
     let rz = (head_rz * w_head + neck_rz * w_neck + chest_rz * w_chest) / w_sum;
     let zc = (head_zc * w_head + neck_zc * w_neck + chest_zc * w_chest) / w_sum;
@@ -217,66 +421,63 @@ fn eval_bust_point(y: f32, theta: f32, is_top_pole: bool, is_bottom_pole: bool) 
             z -= 0.006 * temple * front_mask;
 
             // 2b. Supraorbital brow ridge (arched eyebrows) & glabella
-            let brow_arch_y = 0.386 + 0.009 * gauss(ax - 0.068, 0.035) - 0.006 * gauss(ax, 0.025);
-            let brow_ridge = gauss(y - brow_arch_y, 0.016) * smoothstep(0.115, 0.075, ax);
-            z += 0.015 * brow_ridge * front_mask;
+            let brow_ridge = gauss(y - brow_center_y(ax), 0.019) * smoothstep(0.122, 0.070, ax);
+            z += 0.0085 * brow_ridge * front_mask;
 
             // Glabella slight recess between brows
             let glabella = gauss2(ax, 0.016, y - 0.366, 0.014);
-            z -= 0.005 * glabella * front_mask;
+            z -= 0.004 * glabella * front_mask;
 
-            // 2c. Eye sockets (orbits) + almond aperture + sculpted upper/lower eyelids
+            // 2c. Eye sockets and eyelids draped over the eyeball
             let ex = ax - LEFT_EYE_POS.x;
             let ey = y - LEFT_EYE_POS.y;
-            // Subtle almond cant (outer canthus slightly higher)
-            let ey_canted = ey - 0.07 * ex;
+            let orbit = gauss2(ex, 0.044, ey - 0.002, 0.028);
+            z -= 0.019 * orbit * front_mask;
 
-            // Broad orbital depression beneath the brow
-            let orbit = gauss2(ex, 0.042, ey + 0.003, 0.029);
-            z -= 0.024 * orbit * front_mask;
+            if front_mask > 0.5 {
+                let (lo, hi) = eyelid_opening(ex);
+                if let Some(shell) = eyelid_shell_z(ex, ey) {
+                    z = smooth_max(z, shell, 0.007);
+                }
+                // Supratarsal crease above the upper lid, softer fold below the lower one.
+                let across = smoothstep(0.039, 0.024, ex.abs());
+                z -= 0.0034 * gauss(ey - hi - 0.0085, 0.0030) * across;
+                z -= 0.0012 * gauss(ey - lo + 0.0095, 0.0035) * across;
 
-            // Recessed eye opening so the sculpted eyeball sphere cleanly peeks out
-            let aperture_r2 = (ex / 0.0285).powi(2) + (ey_canted / 0.0138).powi(2);
-            let aperture_in = 1.0 - smoothstep(0.55, 1.15, aperture_r2);
-            z -= 0.046 * aperture_in * front_mask;
-
-            // Upper eyelid rim & supratarsal crease framing the cornea
-            let upper_lid_y = 0.0145 * (1.0 - (ex / 0.033).powi(2)).max(0.0).sqrt();
-            let upper_lid = gauss(ey_canted - upper_lid_y, 0.0068) * smoothstep(0.036, 0.022, ex.abs());
-            z += 0.014 * upper_lid * front_mask;
-
-            // Lower eyelid margin
-            let lower_lid_y = -0.0125 * (1.0 - (ex / 0.032).powi(2)).max(0.0).sqrt();
-            let lower_lid = gauss(ey_canted - lower_lid_y, 0.0062) * smoothstep(0.034, 0.020, ex.abs());
-            z += 0.009 * lower_lid * front_mask;
+                // The opening drops behind the eyeball, leaving a lid edge with thickness.
+                let half = (0.5 * (hi - lo)).max(1e-4);
+                let v = (ey - 0.5 * (hi + lo)).abs() - half;
+                let open = smoothstep(0.0011, -0.0013, v)
+                    * smoothstep(LID_HALF_WIDTH + 0.0006, LID_HALF_WIDTH - 0.0018, ex.abs());
+                z -= 0.026 * open;
+            }
 
             // 2d. Nose: nasion, nasal bridge, rounded tip (lobule), nostril wings (alae), nares
             if y > 0.240 && y < 0.375 && ax < 0.055 {
                 let nose_t = ((0.358 - y) / 0.090).clamp(0.0, 1.0);
-                let bridge_width = 0.0145 + 0.0065 * nose_t;
-                let bridge_profile = smoothstep(0.366, 0.340, y) * smoothstep(0.252, 0.272, y);
-                let bridge_height = 0.014 + 0.052 * nose_t.powf(0.88);
+                let bridge_width = 0.0150 + 0.0080 * nose_t;
+                let bridge_profile = smoothstep(0.366, 0.340, y) * smoothstep(0.243, 0.272, y);
+                let bridge_height = 0.012 + 0.031 * nose_t.powf(1.15);
                 z += bridge_height * bridge_profile * gauss(ax, bridge_width) * front_mask;
 
                 // Rounded nasal tip
-                let tip = gauss2(ax, 0.0155, y - 0.272, 0.015);
-                z += 0.015 * tip * front_mask;
+                let tip = gauss2(ax, 0.0175, y - 0.268, 0.0135);
+                z += 0.013 * tip * front_mask;
                 py -= 0.004 * tip * front_mask;
 
                 // Nostril wings (alae)
-                let alae = gauss2(ax - 0.022, 0.0125, y - 0.264, 0.0115);
-                z += 0.020 * alae * front_mask;
+                let alae = gauss2(ax - 0.0245, 0.0105, y - 0.2605, 0.0105);
+                z += 0.017 * alae * front_mask;
                 x += x.signum() * 0.005 * alae * front_mask;
 
                 // Subtle nostril recesses underneath the wings
-                let nostril = gauss2(ax - 0.0125, 0.0065, y - 0.255, 0.0060);
-                z -= 0.012 * nostril * front_mask;
-                py += 0.003 * nostril * front_mask;
+                let nostril = gauss2(ax - 0.0125, 0.0060, y - 0.2505, 0.0042);
+                z -= 0.011 * nostril * front_mask;
             }
 
             // 2e. Cheekbones (zygomatic eminence) & soft buccal hollow
             let cheek = gauss2(ax - 0.092, 0.038, y - 0.292, 0.032);
-            z += 0.018 * cheek * front_mask;
+            z += 0.012 * cheek * front_mask;
             x += x.signum() * 0.010 * cheek * front_mask;
 
             let buccal = gauss2(ax - 0.084, 0.030, y - 0.222, 0.032);
@@ -296,12 +497,12 @@ fn eval_bust_point(y: f32, theta: f32, is_top_pole: bool, is_bottom_pole: bool) 
             // Upper lip with Cupid's bow
             let cupid_bow = 0.0032 * gauss(ax - 0.012, 0.011) - 0.0022 * gauss(ax, 0.007);
             let upper_lip_center = lip_line_y + 0.0085 + cupid_bow - 0.004 * (ax / 0.048).powi(2);
-            let upper_lip = gauss(y - upper_lip_center, 0.0075) * mouth_w;
-            z += 0.019 * upper_lip * front_mask;
+            let upper_lip = gauss(y - upper_lip_center, 0.0085) * mouth_w;
+            z += 0.0125 * upper_lip * front_mask;
 
             // Lip parting crease (oral fissure)
-            let lip_crease = gauss(y - lip_line_y, 0.0034) * smoothstep(0.052, 0.040, ax);
-            z -= 0.012 * lip_crease * front_mask;
+            let lip_crease = gauss(y - lip_line_y, 0.0032) * smoothstep(0.054, 0.040, ax);
+            z -= 0.0095 * lip_crease * front_mask;
 
             // Subtle corner dimples (modiolus)
             let corner_dimple = gauss2(ax - 0.047, 0.009, y - (lip_line_y - 0.001), 0.009);
@@ -309,12 +510,12 @@ fn eval_bust_point(y: f32, theta: f32, is_top_pole: bool, is_bottom_pole: bool) 
 
             // Lower lip (fuller center tubercle)
             let lower_lip_center = lip_line_y - 0.0115 + 0.004 * (ax / 0.048).powi(2);
-            let lower_lip = gauss(y - lower_lip_center, 0.0088) * smoothstep(0.048, 0.028, ax);
-            z += 0.020 * lower_lip * front_mask;
+            let lower_lip = gauss(y - lower_lip_center, 0.0095) * smoothstep(0.050, 0.022, ax);
+            z += 0.0145 * lower_lip * front_mask;
 
             // Mentolabial fold (crease beneath lower lip)
             let mentolabial = gauss2(ax, 0.036, y - 0.178, 0.011);
-            z -= 0.010 * mentolabial * front_mask;
+            z -= 0.006 * mentolabial * front_mask;
 
             // 2g. Chin (mental protuberance) & jawline definition
             let chin = gauss2(ax, 0.036, y - 0.140, 0.024);
@@ -339,7 +540,7 @@ fn eval_bust_point(y: f32, theta: f32, is_top_pole: bool, is_bottom_pole: bool) 
             // Soft ear lobe at the bottom
             let lobe = gauss2(ez - 0.002, 0.016, ey + 0.036, 0.016);
 
-            let ear_out = (0.025 * helix_ring + 0.014 * lobe - 0.009 * concha) * ear_side;
+            let ear_out = (0.017 * helix_ring + 0.010 * lobe - 0.007 * concha) * ear_side;
             x += x.signum() * ear_out;
             z -= 0.007 * helix_ring * ear_side;
         }
@@ -361,8 +562,7 @@ fn eval_bust_point(y: f32, theta: f32, is_top_pole: bool, is_bottom_pole: bool) 
             let scm_t = ((0.12 - y) / 0.21).clamp(0.0, 1.0);
             let scm_x = 0.088 * (1.0 - scm_t) + 0.022 * scm_t;
             let scm = gauss(ax - scm_x, 0.016) * neck_band * front_mask;
-            z += 0.0075 * scm;
-            x += x.signum() * 0.004 * scm;
+            z += 0.0035 * scm;
 
             // Subtle anterior throat / larynx curve
             let throat = gauss2(ax, 0.020, y - 0.015, 0.026) * front_mask;
@@ -408,8 +608,8 @@ fn eval_bust_point(y: f32, theta: f32, is_top_pole: bool, is_bottom_pole: bool) 
 /// Computes smooth 4-bone skinning weights (`chest`, `neck`, `head`, `jaw`) for a bust vertex.
 fn compute_bust_skin_weights(pos: Vec3) -> ([u32; 4], [f32; 4]) {
     // Primary vertical blend: chest (0) -> neck (1) -> head (2)
-    let w_neck_up = smoothstep(-0.115, 0.045, pos.y);
-    let w_head_up = smoothstep(0.040, 0.190, pos.y);
+    let w_neck_up = smoothstep(-0.030, 0.080, pos.y);
+    let w_head_up = smoothstep(0.055, 0.180, pos.y);
 
     let mut w_chest = 1.0 - w_neck_up;
     let mut w_neck = w_neck_up * (1.0 - w_head_up);
@@ -527,8 +727,8 @@ fn compute_normals_and_tangents(
 
 /// Builds the high-resolution sculpted 3D Human Head, Neck, and Shoulders bust mesh.
 pub fn build_head_bust_mesh() -> HumanMeshData {
-    const SEGMENTS: usize = 64;
-    const RINGS: usize = 48;
+    const SEGMENTS: usize = 160;
+    const RINGS: usize = 220;
     let stride = SEGMENTS + 1;
 
     let mut vertices = Vec::with_capacity((RINGS + 1) * stride);
@@ -541,9 +741,11 @@ pub fn build_head_bust_mesh() -> HumanMeshData {
         let is_bottom = r == RINGS;
 
         for s in 0..=SEGMENTS {
-            let u = s as f32 / SEGMENTS as f32;
-            // Seam at back (-Z); u = 0.5 -> theta = 0 -> front center (+Z)
-            let theta = (u - 0.5) * 2.0 * PI;
+            // Seam at back (-Z); u = 0.5 -> theta = 0 -> front center (+Z).
+            // Columns are ~3x denser across the face, where lids, lips and nostrils need them.
+            let x = 2.0 * s as f32 / SEGMENTS as f32 - 1.0;
+            let theta = PI * (0.34 * x + 0.66 * x * x * x);
+            let u = theta / (2.0 * PI) + 0.5;
             let pos = eval_bust_point(y, theta, is_top, is_bottom);
             let (joints, weights) = compute_bust_skin_weights(pos);
 
@@ -578,6 +780,10 @@ pub fn build_head_bust_mesh() -> HumanMeshData {
     }
 
     compute_normals_and_tangents(&mut vertices, &indices, Some((SEGMENTS, RINGS)));
+    // The skin shader reads |tangent.w| - 1 as a blood-flow tint.
+    for v in &mut vertices {
+        v.tangent[3] = 1.0 + skin_redness(Vec3::from(v.position));
+    }
 
     HumanMeshData { vertices, indices }
 }
@@ -646,17 +852,28 @@ pub fn build_facial_morph_targets(head_mesh: &HumanMeshData) -> Vec<MorphTarget>
 
         // 3. "blink": smoothly brings upper eyelids down over the curved cornea
         {
+            // Upper lid slides down over the eyeball shell until it meets the lower lid.
+            const FOLD: f32 = 0.026;
             let ex = ax - LEFT_EYE_POS.x;
-            let eye_x_mask = smoothstep(0.038, 0.018, ex.abs()) * front;
-            let upper_lid = gauss(p.y - 0.354, 0.0125) * eye_x_mask;
-            let lower_lid = gauss(p.y - 0.324, 0.0085) * eye_x_mask;
-
-            let dy = -0.026 * upper_lid + 0.005 * lower_lid;
-            // Arc slightly forward (+Z) so the closing eyelid clears the corneal sphere cleanly
-            let dz = 0.013 * upper_lid + 0.003 * lower_lid;
-
-            blink_pos[i] = Vec3::new(0.0, dy, dz);
-            blink_nrm[i] = Vec3::new(0.0, -0.10 * upper_lid, 0.12 * upper_lid);
+            let ey = p.y - LEFT_EYE_POS.y;
+            let (lo, hi) = eyelid_opening(ex);
+            if ex.abs() < LID_HALF_WIDTH + 0.004 && ey > lo && ey < hi + FOLD {
+                let closed = lo + 0.0012;
+                let (target, on_lid) = if ey < hi {
+                    let f = (ey - lo) / (hi - lo).max(1e-4);
+                    (lo + (closed - lo) * f, f)
+                } else {
+                    let f = (ey - hi) / FOLD;
+                    (closed + (hi + FOLD - closed) * f, 1.0)
+                };
+                let shell = |y: f32| eyelid_shell_z(ex, y).unwrap_or(LEFT_EYE_POS.z);
+                // Fade out where the shell has already merged into the brow.
+                let hug = on_lid * smoothstep(1.0, 0.55, ((ey - hi) / FOLD).max(0.0));
+                // Morphs move in straight lines; the extra push clears the cornea mid-blink.
+                let dz = (shell(target) - shell(ey) + 0.0052) * hug;
+                blink_pos[i] = Vec3::new(0.0, target - ey, dz);
+                blink_nrm[i] = Vec3::new(0.0, -0.45, 0.10) * hug * (1.0 - (ey - hi).abs() / FOLD);
+            }
         }
 
         // 4. "brow_up": raises brow ridge & lower forehead, gently widens upper eyelids
@@ -799,277 +1016,6 @@ pub fn build_eye_mesh(is_left: bool) -> HumanMeshData {
     HumanMeshData { vertices, indices }
 }
 
-/// Appends a volumetric 3D curved hair ribbon/lock (front + back shell with tapered tips)
-/// whose `tangent` strictly follows the strand flow from root to tip for Kajiya-Kay shading.
-fn append_hair_ribbon(
-    vertices: &mut Vec<SkinnedVertex>,
-    indices: &mut Vec<u32>,
-    control_pts: &[Vec3],
-    base_width: f32,
-    thickness: f32,
-    up_hint: Vec3,
-    u_offset: f32,
-) {
-    let steps = control_pts.len();
-    if steps < 2 {
-        return;
-    }
-
-    // 4 cross-section vertices per ring (diamond/oval tube) -> closed convex volume,
-    // never vanishes from any camera angle under back-face culling!
-    const RING_VERTS: usize = 4;
-    let base_idx = vertices.len() as u32;
-
-    for i in 0..steps {
-        let t = i as f32 / (steps - 1) as f32;
-        let p = control_pts[i];
-
-        let strand_dir = if i == 0 {
-            (control_pts[1] - control_pts[0]).normalize_or_zero()
-        } else if i == steps - 1 {
-            (control_pts[i] - control_pts[i - 1]).normalize_or_zero()
-        } else {
-            (control_pts[i + 1] - control_pts[i - 1]).normalize_or_zero()
-        };
-
-        let mut side = strand_dir.cross(up_hint).normalize_or_zero();
-        if side.length_squared() < 1e-4 {
-            side = strand_dir.cross(Vec3::X).normalize_or_zero();
-        }
-        let outward = side.cross(strand_dir).normalize_or_zero();
-
-        // Taper smoothly toward root and sharply toward tip
-        let width_profile = (1.0 - (t * 1.05).powf(1.8)).max(0.08) * smoothstep(0.0, 0.12, t).max(0.45);
-        let hw = base_width * 0.5 * width_profile;
-        let ht = thickness * 0.5 * width_profile;
-
-        // Skinning: predominantly head (2), subtle blend into neck (1) for lower nape strands
-        let w_neck = smoothstep(0.19, 0.06, p.y) * 0.45;
-        let w_head = 1.0 - w_neck;
-
-        let offsets = [
-            (outward * ht, outward, 0.5),
-            (side * hw, side, 1.0),
-            (-outward * ht, -outward, 0.5),
-            (-side * hw, -side, 0.0),
-        ];
-
-        for (off, nrm, u_local) in offsets {
-            let vp = p + off;
-            let n = nrm.normalize_or_zero();
-            // Kajiya-Kay in human_pbr.wgsl reads strand flow from bitangent `b = cross(n, t)`.
-            // Setting `t = cross(strand_dir, n)` guarantees `b = cross(n, t) == +strand_dir`.
-            let flow = (strand_dir - n * n.dot(strand_dir)).normalize_or_zero();
-            let tan = flow.cross(n).normalize_or_zero();
-            let tan = if tan.length_squared() < 1e-4 {
-                side
-            } else {
-                tan
-            };
-
-            vertices.push(SkinnedVertex {
-                position: vp.to_array(),
-                normal: n.to_array(),
-                tangent: [tan.x, tan.y, tan.z, 1.0],
-                uv: [(u_offset + u_local * 0.25).fract(), t],
-                joints: [JOINT_HEAD as u32, JOINT_NECK as u32, 0, 0],
-                weights: [w_head, w_neck, 0.0, 0.0],
-            });
-        }
-    }
-
-    for i in 0..(steps - 1) {
-        let r0 = base_idx + (i * RING_VERTS) as u32;
-        let r1 = base_idx + ((i + 1) * RING_VERTS) as u32;
-        for k in 0..RING_VERTS {
-            let k_next = (k + 1) % RING_VERTS;
-            let a = r0 + k as u32;
-            let b = r1 + k as u32;
-            let c = r1 + k_next as u32;
-            let d = r0 + k_next as u32;
-            // CCW outward-facing winding verified via (c - a) x (b - a)
-            indices.extend_from_slice(&[a, c, b, a, d, c]);
-        }
-    }
-}
-
-/// Builds the sculpted hair cap plus swept bangs, side locks, and layered back strands
-/// with Kajiya-Kay strand-aligned tangents.
-pub fn build_hair_mesh() -> HumanMeshData {
-    let mut vertices = Vec::new();
-    let mut indices = Vec::new();
-
-    // --- Part 1: Sculpted Cranial Hair Cap ---
-    const CAP_SEGS: usize = 48;
-    const CAP_RINGS: usize = 18;
-    let stride = CAP_SEGS + 1;
-    let cap_base = vertices.len() as u32;
-
-    for r in 0..=CAP_RINGS {
-        let v = r as f32 / CAP_RINGS as f32;
-        for s in 0..=CAP_SEGS {
-            let u = s as f32 / CAP_SEGS as f32;
-            let theta = (u - 0.5) * 2.0 * PI; // 0 = front forehead, +-PI = back nape
-            let cos_t = theta.cos();
-            let sin_t = theta.sin();
-
-            // Natural side-parted hairline: higher over forehead, dipping down behind ears & nape
-            let front_hairline = 0.448 + 0.018 * gauss(theta + 0.35, 0.35);
-            let temple_dip = -0.055 * gauss(sin_t.abs() - 0.86, 0.25) * smoothstep(-0.3, 0.5, cos_t);
-            let back_nape = 0.165;
-            let bottom_y = front_hairline * smoothstep(-0.25, 0.45, cos_t)
-                + back_nape * (1.0 - smoothstep(-0.25, 0.45, cos_t))
-                + temple_dip;
-
-            let y = 0.576 * (1.0 - v) + bottom_y * v;
-
-            // Sample underlying head surface and offset outward with sculpted clump ripples
-            let base_p = if r == 0 {
-                Vec3::new(-0.012, 0.578, -0.012)
-            } else {
-                let scalp = eval_bust_point(y.clamp(0.14, 0.556), theta, false, false);
-                let radial = Vec3::new(scalp.x, (scalp.y - 0.34).max(0.0), scalp.z + 0.012)
-                    .normalize_or_zero();
-                let strand_ripple =
-                    0.0045 * (theta * 14.0 + v * 3.0).sin() + 0.0025 * (theta * 27.0 - v * 2.0).cos();
-                let volume = 0.018 + 0.014 * (1.0 - (v - 0.45).abs() * 1.4).clamp(0.0, 1.0);
-                // Taper neatly onto the scalp at the hairline rim
-                let rim_taper = smoothstep(1.0, 0.82, v);
-                scalp + radial * ((volume + strand_ripple) * rim_taper + 0.004)
-            };
-
-            let w_neck = smoothstep(0.22, 0.12, base_p.y) * 0.30;
-            let w_head = 1.0 - w_neck;
-
-            // Initial tangent pointing downward along the hair flow (re-orthogonalized below)
-            vertices.push(SkinnedVertex {
-                position: base_p.to_array(),
-                normal: [0.0, 1.0, 0.0],
-                tangent: [0.0, -1.0, 0.0, 1.0],
-                uv: [u * 3.0, v],
-                joints: [JOINT_HEAD as u32, JOINT_NECK as u32, 0, 0],
-                weights: [w_head, w_neck, 0.0, 0.0],
-            });
-        }
-    }
-
-    for r in 0..CAP_RINGS {
-        for s in 0..CAP_SEGS {
-            let a = cap_base + (r * stride + s) as u32;
-            let b = cap_base + ((r + 1) * stride + s) as u32;
-            let c = cap_base + ((r + 1) * stride + s + 1) as u32;
-            let d = cap_base + (r * stride + s + 1) as u32;
-            indices.extend_from_slice(&[a, b, c, a, c, d]);
-        }
-    }
-
-    // Compute smooth cap normals, then align tangent so bitangent `b = cross(n, t)` flows root -> tip!
-    compute_normals_and_tangents(&mut vertices, &indices, Some((CAP_SEGS, CAP_RINGS)));
-    for r in 0..=CAP_RINGS {
-        for s in 0..=CAP_SEGS {
-            let idx = r * stride + s;
-            let r_next = (r + 1).min(CAP_RINGS);
-            let r_prev = r.saturating_sub(1);
-            let p_prev = Vec3::from(vertices[r_prev * stride + s].position);
-            let p_next = Vec3::from(vertices[r_next * stride + s].position);
-            let n = Vec3::from(vertices[idx].normal);
-            let flow = p_next - p_prev;
-            let flow = (flow - n * n.dot(flow)).normalize_or_zero();
-            let tan = flow.cross(n).normalize_or_zero();
-            if tan.length_squared() > 1e-4 {
-                vertices[idx].tangent = [tan.x, tan.y, tan.z, 1.0];
-            }
-        }
-    }
-
-    // --- Part 2: Layered Swept Hair Cards / Volumetric Locks ---
-    // 2a. Side-swept bangs curving from part across forehead
-    let bang_specs: [(f32, f32, f32, f32, f32); 7] = [
-        (-0.045, 0.545, 0.085, 0.445, 0.046),
-        (-0.032, 0.552, 0.118, 0.422, 0.042),
-        (-0.015, 0.558, 0.145, 0.392, 0.040),
-        (0.012, 0.562, 0.162, 0.365, 0.038),
-        (-0.062, 0.538, -0.118, 0.428, 0.044),
-        (-0.075, 0.528, -0.148, 0.390, 0.040),
-        (-0.052, 0.548, 0.032, 0.462, 0.048),
-    ];
-
-    for (bi, &(x0, y0, x1, y1, width)) in bang_specs.iter().enumerate() {
-        let mut pts = Vec::with_capacity(9);
-        for k in 0..9 {
-            let t = k as f32 / 8.0;
-            let x = x0 + (x1 - x0) * t + (t * PI).sin() * 0.018 * (x1 - x0).signum();
-            let y = y0 + (y1 - y0) * t.powf(1.25);
-            // Hug just outside the forehead/temple ellipsoid
-            let z_forehead = (0.192 - x * x * 1.45 - (y - 0.36).powi(2) * 1.35).max(0.02);
-            let lift = 0.014 * (t * PI).sin() + 0.008;
-            pts.push(Vec3::new(x, y, z_forehead + lift));
-        }
-        append_hair_ribbon(
-            &mut vertices,
-            &mut indices,
-            &pts,
-            width,
-            0.014,
-            Vec3::new(0.0, 0.3, 1.0),
-            bi as f32 * 0.17,
-        );
-    }
-
-    // 2b. Framing side locks & temple cascades on both sides (sculpted static layer)
-    for &side in &[-1.0_f32, 1.0_f32] {
-        for li in 0..5 {
-            let z_start = 0.075 - li as f32 * 0.046;
-            let y_top = 0.505 - li as f32 * 0.010;
-            let y_bot = 0.185 - li as f32 * 0.022;
-            let mut pts = Vec::with_capacity(9);
-            for k in 0..9 {
-                let t = k as f32 / 8.0;
-                let y = y_top + (y_bot - y_top) * t;
-                let outward_arc = 0.168 + 0.026 * (t * PI).sin() - 0.024 * t * t;
-                let x = side * outward_arc;
-                let z = z_start - 0.025 * t + 0.018 * (t * PI * 1.4).sin();
-                pts.push(Vec3::new(x, y, z));
-            }
-            append_hair_ribbon(
-                &mut vertices,
-                &mut indices,
-                &pts,
-                0.048 - li as f32 * 0.003,
-                0.016,
-                Vec3::new(side, 0.15, 0.0),
-                0.23 * li as f32,
-            );
-        }
-    }
-
-    // 2c. Swept back / crown volume locks over occiput down to nape
-    for bi in 0..10 {
-        let frac = (bi as f32 / 9.0) * 2.0 - 1.0; // -1..+1 across back of head
-        let az = PI + frac * 1.15;
-        let mut pts = Vec::with_capacity(9);
-        for k in 0..9 {
-            let t = k as f32 / 8.0;
-            let y = 0.545 - t * 0.405;
-            let r_occ = 0.145 + 0.072 * (t * PI * 0.88).sin() - 0.032 * t * t;
-            let x = r_occ * az.sin();
-            let z = -0.012 + r_occ * az.cos();
-            pts.push(Vec3::new(x, y, z));
-        }
-        append_hair_ribbon(
-            &mut vertices,
-            &mut indices,
-            &pts,
-            0.056,
-            0.018,
-            Vec3::new(az.sin(), 0.25, az.cos()),
-            bi as f32 * 0.13,
-        );
-    }
-
-    HumanMeshData { vertices, indices }
-}
-
 /// Builds a sleek museum bust pedestal + wide shadow-catcher studio plinth.
 pub fn build_pedestal_mesh() -> HumanMeshData {
     const SEGMENTS: usize = 48;
@@ -1182,6 +1128,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn eyelids_clear_the_cornea_through_a_blink() {
+        let head = build_head_bust_mesh();
+        let morphs = build_facial_morph_targets(&head);
+        let blink = morphs.iter().find(|m| m.name == "blink").unwrap();
+        let (_, hi) = eyelid_opening(0.0);
+        let mut checked = 0;
+        for (v, d) in head.vertices.iter().zip(&blink.position_deltas) {
+            let p = Vec3::from(v.position);
+            let ey = p.y - LEFT_EYE_POS.y;
+            // Lid skin just above the opening, over the pupil.
+            if (p.x - LEFT_EYE_POS.x).abs() > 0.010 || ey < hi + 0.002 || ey > hi + 0.008 || p.z < 0.0 {
+                continue;
+            }
+            for w in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                let offset = p + *d * w - LEFT_EYE_POS;
+                let r = offset.length();
+                let cornea = 0.0024 * smoothstep(0.82, 1.0, offset.z / r);
+                assert!(r > EYE_RADIUS + cornea, "lid inside cornea at {p}, weight {w}");
+            }
+            checked += 1;
+        }
+        assert!(checked > 10);
+    }
+
+    #[test]
     fn bust_assets_have_valid_geometry_and_weights() {
         let assets = HumanBustAssets::build();
         assert!(assets.head_bust.vertices.len() > 2000);
@@ -1195,8 +1166,11 @@ mod tests {
             assert!((w_sum - 1.0).abs() < 1e-3);
             let n_len = Vec3::from(v.normal).length();
             assert!((n_len - 1.0).abs() < 1e-2);
-            assert_eq!(v.tangent[3], 1.0);
+            assert!((1.0..=2.0).contains(&v.tangent[3]));
         }
         assert_eq!(assets.skeleton.joints.len(), 6);
+        for mt in &assets.facial_hair_morphs {
+            assert_eq!(mt.position_deltas.len(), assets.facial_hair.vertices.len());
+        }
     }
 }

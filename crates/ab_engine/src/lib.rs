@@ -12,8 +12,8 @@ pub use log;
 
 pub mod prelude {
     pub use ab_animation::{
-        AnimationClip, AnimationPlayer, FacialExpression, FacialRig, Joint, MorphTarget, Pose,
-        Skeleton,
+        AnimationClip, AnimationPlayer, FacialExpression, FacialRig, FaceLandmarks, Joint,
+        LandmarkWarp, MorphTarget, Pose, ProportionStandard, Skeleton,
     };
     pub use ab_assets::{AssetError, AssetSource, LoadedGltfScene, MemoryAssetSource};
     pub use ab_ecs::{Entity, Material, MeshId, Node, Scene};

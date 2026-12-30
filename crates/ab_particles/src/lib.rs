@@ -44,6 +44,29 @@ mod tests {
     }
 
     #[test]
+    fn capsule_pushes_particles_out_along_its_axis_and_caps() {
+        let capsule = Collider::Capsule {
+            a: Vec3::ZERO,
+            b: Vec3::Y,
+            radius: 0.2,
+            restitution: 0.0,
+            friction: 0.0,
+        };
+        // Side of the shaft, beyond the cap, and clear of the shape.
+        for (start, expected) in [
+            (Vec3::new(0.1, 0.5, 0.0), Some(Vec3::new(0.25, 0.5, 0.0))),
+            (Vec3::new(0.0, 1.1, 0.0), Some(Vec3::new(0.0, 1.25, 0.0))),
+            (Vec3::new(0.3, 0.5, 0.0), None),
+        ] {
+            let mut pos = start;
+            let mut vel = Vec3::new(-1.0, -1.0, 0.0);
+            let hit = collider::resolve_collider(&mut pos, &mut vel, 0.05, &capsule);
+            assert_eq!(hit, expected.is_some());
+            assert!((pos - expected.unwrap_or(start)).length() < 1e-5);
+        }
+    }
+
+    #[test]
     fn level1_ballistic_gravity_and_floor_bounce() {
         let mut sys = BallisticSystem::new(64);
         sys.colliders.push(Collider::floor(0.0, 0.8, 0.1));

@@ -259,10 +259,10 @@ fn eval_skin_light(
     // Lobe 1: broad dry skin specular; Lobe 2: sharper oily sebum sheen.
     let f0_skin = vec3<f32>(0.028);
     let rough_lobe1 = clamp(skin_rough, 0.24, 0.88);
-    let rough_lobe2 = clamp(skin_rough * 0.40, 0.10, 0.38);
+    let rough_lobe2 = clamp(skin_rough * 0.58, 0.16, 0.50);
     let spec1 = cook_torrance_spec(n_detail, v, l, rough_lobe1, f0_skin);
     let spec2 = cook_torrance_spec(n_detail, v, l, rough_lobe2, f0_skin);
-    let spec = (spec1 * 0.72 + spec2 * 0.28) * ndotl_detail * shadow_factor;
+    let spec = (spec1 * 0.80 + spec2 * 0.20) * ndotl_detail * shadow_factor;
 
     return (diffuse + spec) * radiance;
 }
@@ -346,6 +346,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // Screen-space derivatives computed in uniform control flow for skin curvature estimation.
     let dn_len = length(fwidth(n_geom));
     let dp_len = max(length(fwidth(in.world_pos)), 1e-4);
+    // The pore map has no mips: fade it out once a texel is smaller than a pixel.
+    let pore_texels = length(fwidth(in.uv)) * max(obj.sss_and_detail.w, 0.01) * 256.0;
+    let pore_fade = clamp(1.6 / max(pore_texels, 1e-3), 0.0, 1.0);
 
     // 2. 3x3 PCF Soft Shadow sampling (executed unconditionally in uniform control flow).
     let proj = in.shadow_coord.xyz / max(in.shadow_coord.w, 1e-5);
@@ -394,13 +397,18 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // =====================================================================
         // MODE 1: HUMAN SKIN (Pre-Integrated SSS + Pore Normals + Dual-Lobe Spec)
         // =====================================================================
+        // |tangent.w| - 1 carries an optional blood-flow tint (lips, cheeks, nose).
+        let redness = clamp(abs(in.world_tangent.w) - 1.0, 0.0, 1.0);
+        let albedo = mix(obj.base_color.rgb, obj.base_color.rgb * vec3<f32>(0.80, 0.52, 0.55), redness);
+        let roughness = mix(roughness, roughness * 0.80, redness);
         let pore_uv = in.uv * pore_detail_scale;
         let pore_sample = textureSampleLevel(pore_normal_tex, linear_sampler, pore_uv, 0.0);
         var tn = pore_sample.xyz * 2.0 - 1.0;
-        tn = normalize(vec3<f32>(tn.xy * 0.65, max(tn.z, 0.2)));
+        tn = normalize(vec3<f32>(tn.xy * 0.45 * pore_fade * pore_fade, max(tn.z, 0.2)));
         let n_detail = normalize(t_vec * tn.x + b_vec * tn.y + n_geom * tn.z);
 
-        let skin_rough = clamp(roughness + (pore_sample.a - 0.5) * 0.18, 0.16, 0.90);
+        // Lost pore normals are folded into roughness, or distant skin turns to plastic.
+        let skin_rough = clamp(roughness + 0.12 * (1.0 - pore_fade) + (pore_sample.a - 0.5) * 0.18 * pore_fade, 0.16, 0.90);
         let curvature = clamp((dn_len / dp_len) * 0.065 * curvature_scale, 0.08, 0.96);
 
         // Key (shadowed), Fill, and Rim lights with Pre-Integrated SSS + Dual-Lobe Specular.
@@ -475,8 +483,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let f_cornea = fresnel_schlick(ndotv, f0_cornea);
         let catchlight = sample_studio_ibl(r_dir, 0.035) * (f_cornea * 1.45 + vec3<f32>(0.04) * iris_mask);
         let ambient_eye = eye_albedo * sample_studio_ibl(n_geom, 0.90) * hemi_ao;
+        // Shade cast by the upper lid and lashes.
+        let lid_ao = mix(0.38, 1.0, smoothstep(0.24, 0.03, uv_c.y));
 
-        lit = eye_diffuse + spec_k + spec_f + spec_r + catchlight + ambient_eye;
+        lit = (eye_diffuse + ambient_eye) * lid_ao + spec_k + spec_f + spec_r + catchlight;
     } else if (shader_mode == 3u) {
         // =====================================================================
         // MODE 3: HUMAN HAIR (Anisotropic Kajiya-Kay / Marschner-Lite Dual-Shift)

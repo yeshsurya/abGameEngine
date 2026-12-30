@@ -49,3 +49,31 @@ fn vs_shadow(v: SkinnedVertexInput) -> @builtin(position) vec4<f32> {
     let world_pos = obj.model * local_pos;
     return light_vp * world_pos;
 }
+
+// Strand hair: expands each centerline into a ribbon facing the light (see `hair.rs`).
+@vertex
+fn vs_shadow_hair(v: SkinnedVertexInput) -> @builtin(position) vec4<f32> {
+    var local_pos = vec4<f32>(v.position, 1.0);
+    var local_dir = vec4<f32>(v.tangent.xyz, 0.0);
+
+    if (obj.extra_params.z > 0.5) {
+        let w_sum = v.weights.x + v.weights.y + v.weights.z + v.weights.w;
+        let w = v.weights / max(w_sum, 1e-4);
+        let skin_mat =
+            obj.bones[min(v.joints.x, 63u)] * w.x +
+            obj.bones[min(v.joints.y, 63u)] * w.y +
+            obj.bones[min(v.joints.z, 63u)] * w.z +
+            obj.bones[min(v.joints.w, 63u)] * w.w;
+        local_pos = skin_mat * local_pos;
+        local_dir = skin_mat * local_dir;
+    }
+
+    let center = (obj.model * local_pos).xyz;
+    let dir = (obj.model * local_dir).xyz;
+    let light_axis = vec3<f32>(light_vp[0].z, light_vp[1].z, light_vp[2].z);
+    let across = cross(dir, light_axis);
+    let across_len = length(across);
+    let side = select(vec3<f32>(1.0, 0.0, 0.0), across / across_len, across_len > 1e-6);
+    // Only half the strands are drawn into the shadow map, so each one casts double width.
+    return light_vp * vec4<f32>(center + side * v.tangent.w * 2.0, 1.0);
+}

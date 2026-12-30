@@ -3,10 +3,12 @@
 
 pub mod clip;
 pub mod morph;
+pub mod proportions;
 pub mod skeleton;
 
 pub use clip::{AnimationClip, AnimationPlayer, JointTrack, MorphTrack};
 pub use morph::{apply_morphs, FacialExpression, FacialRig, MorphTarget};
+pub use proportions::{FaceLandmarks, LandmarkWarp, ProportionStandard, RatioCheck, PHI};
 pub use skeleton::{
     compute_look_at_rotation, solve_two_bone_ik, Joint, Pose, Skeleton, MAX_SKIN_JOINTS,
 };

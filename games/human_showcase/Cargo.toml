@@ -16,3 +16,6 @@ ab_engine.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen.workspace = true
+
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "android")))'.dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }

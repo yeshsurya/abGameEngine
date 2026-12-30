@@ -25,6 +25,14 @@ pub enum Collider {
         restitution: f32,
         friction: f32,
     },
+    /// Solid capsule: a sphere swept along the segment `a`-`b` (limbs, necks, torsos).
+    Capsule {
+        a: Vec3,
+        b: Vec3,
+        radius: f32,
+        restitution: f32,
+        friction: f32,
+    },
     /// Hollow bounding box keeping particles contained inside `[min, max]`.
     ContainerBox {
         min: Vec3,
@@ -110,6 +118,31 @@ pub fn resolve_collider(pos: &mut Vec3, vel: &mut Vec3, radius: f32, collider: &
                 return true;
             }
             false
+        }
+        Collider::Capsule {
+            a,
+            b,
+            radius: capsule_radius,
+            restitution,
+            friction,
+        } => {
+            let axis = b - a;
+            let t = if axis.length_squared() > 1e-10 {
+                ((*pos - a).dot(axis) / axis.length_squared()).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            resolve_collider(
+                pos,
+                vel,
+                radius,
+                &Collider::SolidSphere {
+                    center: a + axis * t,
+                    radius: capsule_radius,
+                    restitution,
+                    friction,
+                },
+            )
         }
         Collider::SolidBox {
             aabb,

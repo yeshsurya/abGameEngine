@@ -31,6 +31,7 @@ pub struct SkinnedVertex {
     pub position: [f32; 3],
     pub normal: [f32; 3],
     /// XYZ = tangent direction, W = bitangent handedness sign (`+1.0` or `-1.0`).
+    /// The skin shader reads `|W| - 1` as an optional `0..=1` redness tint (lips, cheeks).
     pub tangent: [f32; 4],
     pub uv: [f32; 2],
     pub joints: [u32; 4],
@@ -64,6 +65,8 @@ pub enum ShaderMode {
     HumanSkin = 1,
     HumanEye = 2,
     HumanHair = 3,
+    /// Camera-facing strand geometry built with [`crate::hair::append_strand`].
+    HairStrands = 4,
 }
 
 /// Physically-based material parameters for human skin, eyes, hair, and standard props/clothing.
@@ -90,11 +93,11 @@ impl HumanMaterial {
     /// Natural photorealistic human skin preset with Pre-Integrated SSS and pore micro-detail.
     pub fn skin() -> Self {
         Self {
-            base_color: [0.80, 0.56, 0.44, 1.0],
+            base_color: [0.56, 0.325, 0.225, 1.0],
             roughness: 0.44,
             metallic: 0.0,
-            sss_strength: 0.85,
-            sss_color: [0.92, 0.24, 0.14],
+            sss_strength: 0.60,
+            sss_color: [0.85, 0.36, 0.25],
             shader_mode: ShaderMode::HumanSkin,
             pore_detail_scale: 14.0,
             ao_strength: 0.45,
@@ -105,7 +108,7 @@ impl HumanMaterial {
     /// Wet cornea eyeball preset using procedural iris, parallax refraction, and studio catchlights.
     pub fn eye() -> Self {
         Self {
-            base_color: [1.0, 1.0, 1.0, 1.0],
+            base_color: [0.74, 0.72, 0.70, 1.0],
             roughness: 0.04,
             metallic: 0.0,
             sss_strength: 0.35,
@@ -129,6 +132,16 @@ impl HumanMaterial {
             pore_detail_scale: 1.0,
             ao_strength: 0.55,
             curvature_scale: 1.0,
+        }
+    }
+
+    /// Strand hair preset (Marschner R/TT/TRT fiber scattering). `base_color` is the fiber color.
+    pub fn hair_strands(color: [f32; 3]) -> Self {
+        Self {
+            base_color: [color[0], color[1], color[2], 1.0],
+            roughness: 0.34,
+            shader_mode: ShaderMode::HairStrands,
+            ..Self::hair()
         }
     }
 
@@ -166,7 +179,14 @@ pub struct HumanLightRig {
     pub ambient_sky: Vec3,
     pub ambient_ground: Vec3,
     pub exposure: f32,
+    /// World-space point the key light's shadow map is centered on.
+    pub shadow_focus: Vec3,
+    /// Half size of the square region covered by the shadow map. Smaller is sharper.
+    pub shadow_extent: f32,
 }
+
+const DEFAULT_SHADOW_FOCUS: Vec3 = Vec3::new(0.0, 0.95, 0.0);
+const DEFAULT_SHADOW_EXTENT: f32 = 2.8;
 
 impl Default for HumanLightRig {
     fn default() -> Self {
@@ -190,6 +210,8 @@ impl HumanLightRig {
             ambient_sky: Vec3::new(0.24, 0.28, 0.36),
             ambient_ground: Vec3::new(0.14, 0.11, 0.10),
             exposure: 1.05,
+            shadow_focus: DEFAULT_SHADOW_FOCUS,
+            shadow_extent: DEFAULT_SHADOW_EXTENT,
         }
     }
 
@@ -208,6 +230,8 @@ impl HumanLightRig {
             ambient_sky: Vec3::new(0.22, 0.26, 0.40),
             ambient_ground: Vec3::new(0.20, 0.13, 0.08),
             exposure: 1.05,
+            shadow_focus: DEFAULT_SHADOW_FOCUS,
+            shadow_extent: DEFAULT_SHADOW_EXTENT,
         }
     }
 
@@ -226,6 +250,8 @@ impl HumanLightRig {
             ambient_sky: Vec3::new(0.14, 0.22, 0.34),
             ambient_ground: Vec3::new(0.08, 0.07, 0.14),
             exposure: 1.10,
+            shadow_focus: DEFAULT_SHADOW_FOCUS,
+            shadow_extent: DEFAULT_SHADOW_EXTENT,
         }
     }
 
@@ -238,7 +264,8 @@ impl HumanLightRig {
             dir
         };
 
-        let focus = Vec3::new(0.0, 0.95, 0.0);
+        let focus = self.shadow_focus;
+        let e = self.shadow_extent.max(0.05);
         let light_pos = focus - dir * 8.0;
         let up = if dir.y.abs() > 0.98 {
             Vec3::Z
@@ -247,7 +274,7 @@ impl HumanLightRig {
         };
 
         let view = Mat4::look_at_rh(light_pos, focus, up);
-        let proj = Mat4::orthographic_rh(-2.8, 2.8, -2.8, 2.8, 0.5, 18.0);
+        let proj = Mat4::orthographic_rh(-e, e, -e, e, 0.5, 18.0);
         proj * view
     }
 }
@@ -350,6 +377,8 @@ struct ObjectUniformSlot {
 pub struct HumanPbrPipeline {
     shadow_pipeline: wgpu::RenderPipeline,
     scene_pipeline: wgpu::RenderPipeline,
+    hair_shadow_pipeline: wgpu::RenderPipeline,
+    hair_scene_pipeline: wgpu::RenderPipeline,
 
     _shadow_texture: wgpu::Texture,
     shadow_view: wgpu::TextureView,
@@ -376,6 +405,7 @@ impl HumanPbrPipeline {
         queue: &wgpu::Queue,
         color_format: wgpu::TextureFormat,
         depth_format: wgpu::TextureFormat,
+        sample_count: u32,
     ) -> Self {
         // 1. Shadow depth texture (2048x2048 Depth32Float, WebGL2 downlevel compliant).
         let shadow_texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -623,12 +653,13 @@ impl HumanPbrPipeline {
                 push_constant_ranges: &[],
             });
 
-        let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("human_shadow_pipeline"),
+        let make_shadow_pipeline = |label, entry_point, cull_mode| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
             layout: Some(&shadow_pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &shadow_shader,
-                entry_point: Some("vs_shadow"),
+                entry_point: Some(entry_point),
                 buffers: &[SkinnedVertex::desc()],
                 compilation_options: Default::default(),
             },
@@ -637,7 +668,7 @@ impl HumanPbrPipeline {
                 topology: wgpu::PrimitiveTopology::TriangleList,
                 strip_index_format: None,
                 front_face: wgpu::FrontFace::Ccw,
-                cull_mode: Some(wgpu::Face::Back),
+                cull_mode,
                 polygon_mode: wgpu::PolygonMode::Fill,
                 unclipped_depth: false,
                 conservative: false,
@@ -656,11 +687,23 @@ impl HumanPbrPipeline {
             multisample: wgpu::MultisampleState::default(),
             multiview: None,
             cache: None,
-        });
+        })
+        };
+        let shadow_pipeline =
+            make_shadow_pipeline("human_shadow_pipeline", "vs_shadow", Some(wgpu::Face::Back));
+        // Strand ribbons have no meaningful back side.
+        let hair_shadow_pipeline =
+            make_shadow_pipeline("hair_shadow_pipeline", "vs_shadow_hair", None);
 
         let scene_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("human_pbr_shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/human_pbr.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(
+                    include_str!("shaders/human_pbr.wgsl"),
+                    include_str!("shaders/hair_strands.wgsl")
+                )
+                .into(),
+            ),
         });
 
         let scene_pipeline_layout =
@@ -670,21 +713,22 @@ impl HumanPbrPipeline {
                 push_constant_ranges: &[],
             });
 
-        let scene_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("human_pbr_pipeline"),
+        let make_scene_pipeline = |label, vs, fs, cull_mode, blend, alpha_to_coverage_enabled| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
             layout: Some(&scene_pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &scene_shader,
-                entry_point: Some("vs_main"),
+                entry_point: Some(vs),
                 buffers: &[SkinnedVertex::desc()],
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &scene_shader,
-                entry_point: Some("fs_main"),
+                entry_point: Some(fs),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: color_format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    blend,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
                 compilation_options: Default::default(),
@@ -693,7 +737,7 @@ impl HumanPbrPipeline {
                 topology: wgpu::PrimitiveTopology::TriangleList,
                 strip_index_format: None,
                 front_face: wgpu::FrontFace::Ccw,
-                cull_mode: Some(wgpu::Face::Back),
+                cull_mode,
                 polygon_mode: wgpu::PolygonMode::Fill,
                 unclipped_depth: false,
                 conservative: false,
@@ -705,14 +749,38 @@ impl HumanPbrPipeline {
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
-            multisample: wgpu::MultisampleState::default(),
+            multisample: wgpu::MultisampleState {
+                count: sample_count,
+                mask: !0,
+                alpha_to_coverage_enabled,
+            },
             multiview: None,
             cache: None,
-        });
+        })
+        };
+        let scene_pipeline = make_scene_pipeline(
+            "human_pbr_pipeline",
+            "vs_main",
+            "fs_main",
+            Some(wgpu::Face::Back),
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            false,
+        );
+        // Alpha-to-coverage gives order-independent soft strands without sorting.
+        let hair_scene_pipeline = make_scene_pipeline(
+            "hair_strand_pipeline",
+            "vs_hair",
+            "fs_hair",
+            None,
+            None,
+            sample_count > 1,
+        );
 
         Self {
             shadow_pipeline,
             scene_pipeline,
+            hair_shadow_pipeline,
+            hair_scene_pipeline,
             _shadow_texture: shadow_texture,
             shadow_view,
             shadow_light_vp_buffer,
@@ -784,6 +852,7 @@ impl HumanPbrPipeline {
         camera: &Camera3D,
         light_rig: &HumanLightRig,
         draws: &[HumanDrawCall],
+        viewport_height: u32,
     ) {
         let light_vp = light_rig.light_view_projection();
         let light_vp_cols = light_vp.to_cols_array_2d();
@@ -796,6 +865,11 @@ impl HumanPbrPipeline {
         let key_dir = light_rig.key_dir.normalize_or_zero();
         let fill_dir = light_rig.fill_dir.normalize_or_zero();
         let rim_dir = light_rig.rim_dir.normalize_or_zero();
+
+        // World-space height of one pixel at unit distance: lets the hair vertex shader keep
+        // strands from shrinking below what MSAA can resolve.
+        let pixel_scale =
+            2.0 * (camera.fov_y_radians * 0.5).tan() / viewport_height.max(1) as f32;
 
         let scene_uniform = SceneUniform {
             view_proj: camera.view_projection_matrix().to_cols_array_2d(),
@@ -832,7 +906,7 @@ impl HumanPbrPipeline {
                 light_rig.ambient_ground.x,
                 light_rig.ambient_ground.y,
                 light_rig.ambient_ground.z,
-                0.0,
+                pixel_scale,
             ],
         };
         queue.write_buffer(
@@ -865,7 +939,6 @@ impl HumanPbrPipeline {
             occlusion_query_set: None,
         });
 
-        pass.set_pipeline(&self.shadow_pipeline);
         pass.set_bind_group(0, &self.shadow_light_bind_group, &[]);
 
         for (slot_idx, draw) in draws.iter().enumerate() {
@@ -878,10 +951,20 @@ impl HumanPbrPipeline {
             if mesh.num_indices == 0 {
                 continue;
             }
+            // Strands are stored in random order, so half of them is an even subset. They are
+            // drawn at double width, which keeps the volume's density for half the cost.
+            let (pipeline, num_indices) = match draw.material.shader_mode {
+                ShaderMode::HairStrands => (
+                    &self.hair_shadow_pipeline,
+                    (mesh.num_indices / 2).next_multiple_of(6),
+                ),
+                _ => (&self.shadow_pipeline, mesh.num_indices),
+            };
+            pass.set_pipeline(pipeline);
             pass.set_bind_group(1, &slot.bind_group, &[]);
             pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
             pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..mesh.num_indices, 0, 0..1);
+            pass.draw_indexed(0..num_indices, 0, 0..1);
         }
     }
 
@@ -891,7 +974,6 @@ impl HumanPbrPipeline {
         pass: &mut wgpu::RenderPass<'a>,
         draws: &[HumanDrawCall],
     ) {
-        pass.set_pipeline(&self.scene_pipeline);
         pass.set_bind_group(0, &self.scene_bind_group, &[]);
 
         for (slot_idx, draw) in draws.iter().enumerate() {
@@ -904,6 +986,10 @@ impl HumanPbrPipeline {
             if mesh.num_indices == 0 {
                 continue;
             }
+            pass.set_pipeline(match draw.material.shader_mode {
+                ShaderMode::HairStrands => &self.hair_scene_pipeline,
+                _ => &self.scene_pipeline,
+            });
             pass.set_bind_group(1, &slot.bind_group, &[]);
             pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
             pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
@@ -939,8 +1025,9 @@ impl HumanPbrPipeline {
         camera: &Camera3D,
         light_rig: &HumanLightRig,
         draws: &[HumanDrawCall],
+        viewport_height: u32,
     ) {
-        self.prepare(device, queue, camera, light_rig, draws);
+        self.prepare(device, queue, camera, light_rig, draws, viewport_height);
         let this: &'a Self = &*self;
         this.record_scene_pass(pass, draws);
     }
@@ -1064,6 +1151,7 @@ mod tests {
             &queue,
             wgpu::TextureFormat::Bgra8UnormSrgb,
             wgpu::TextureFormat::Depth32Float,
+            4,
         );
     }
 }

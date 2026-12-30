@@ -1,5 +1,6 @@
 //! Cross-platform 3D wgpu renderer (Desktop DX12/Vulkan, Web WebGL2/WebGPU, Android Vulkan/GLES3).
 
+pub mod hair;
 pub mod ibl;
 pub mod mesh;
 pub mod pbr_human;
@@ -14,6 +15,10 @@ use pbr_human::{HumanDrawCall, HumanLightRig, HumanMeshData, HumanPbrPipeline, S
 use wgpu::util::DeviceExt;
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+
+/// Preferred MSAA level. 4x is guaranteed by WebGPU and near-universal on WebGL2 / GLES3;
+/// [`Renderer`] falls back to 1x when the adapter reports no support.
+const PREFERRED_SAMPLE_COUNT: u32 = 4;
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
@@ -58,11 +63,15 @@ struct GpuMesh {
 }
 
 pub struct Renderer {
-    surface: wgpu::Surface<'static>,
+    /// `None` for headless (offscreen) renderers.
+    surface: Option<wgpu::Surface<'static>>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     depth_view: wgpu::TextureView,
+    /// Multisampled color target resolved into the output view (`None` when `sample_count == 1`).
+    msaa_view: Option<wgpu::TextureView>,
+    sample_count: u32,
     pipeline: wgpu::RenderPipeline,
     camera_buffer: wgpu::Buffer,
     camera_bind_group: wgpu::BindGroup,
@@ -106,27 +115,7 @@ impl Renderer {
             .await
             .ok_or_else(|| "No suitable GPU adapter found".to_string())?;
 
-        log::info!("ab_render adapter: {:?}", adapter.get_info());
-
-        #[cfg(target_arch = "wasm32")]
-        let required_limits =
-            wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits());
-        #[cfg(not(target_arch = "wasm32"))]
-        let required_limits =
-            wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
-
-        let (device, queue) = adapter
-            .request_device(
-                &wgpu::DeviceDescriptor {
-                    label: Some("ab_render_device"),
-                    required_features: wgpu::Features::empty(),
-                    required_limits,
-                    memory_hints: wgpu::MemoryHints::Performance,
-                },
-                None,
-            )
-            .await
-            .map_err(|e| format!("Failed to request GPU device: {e}"))?;
+        let (device, queue) = Self::request_device(&adapter).await?;
 
         let max_dim = device.limits().max_texture_dimension_2d.max(1);
         let width = width.clamp(1, max_dim);
@@ -152,7 +141,106 @@ impl Renderer {
         };
         surface.configure(&device, &config);
 
-        let depth_view = Self::create_depth_view(&device, width, height);
+        Ok(Self::from_parts(
+            &adapter,
+            device,
+            queue,
+            Some(surface),
+            config,
+            clear_color,
+        ))
+    }
+
+    /// Creates a windowless renderer for offscreen capture and visual regression tests.
+    /// Use [`Self::render_to_rgba`] to read frames back.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn new_headless(
+        width: u32,
+        height: u32,
+        clear_color: [f64; 4],
+    ) -> Result<Self, String> {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+            })
+            .await
+            .ok_or_else(|| "No suitable GPU adapter found".to_string())?;
+        let (device, queue) = Self::request_device(&adapter).await?;
+
+        let max_dim = device.limits().max_texture_dimension_2d.max(1);
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            width: width.clamp(1, max_dim),
+            height: height.clamp(1, max_dim),
+            present_mode: wgpu::PresentMode::AutoVsync,
+            alpha_mode: wgpu::CompositeAlphaMode::Auto,
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+        };
+        Ok(Self::from_parts(
+            &adapter,
+            device,
+            queue,
+            None,
+            config,
+            clear_color,
+        ))
+    }
+
+    async fn request_device(
+        adapter: &wgpu::Adapter,
+    ) -> Result<(wgpu::Device, wgpu::Queue), String> {
+        log::info!("ab_render adapter: {:?}", adapter.get_info());
+
+        #[cfg(target_arch = "wasm32")]
+        let required_limits =
+            wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits());
+        #[cfg(not(target_arch = "wasm32"))]
+        let required_limits =
+            wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
+
+        adapter
+            .request_device(
+                &wgpu::DeviceDescriptor {
+                    label: Some("ab_render_device"),
+                    required_features: wgpu::Features::empty(),
+                    required_limits,
+                    memory_hints: wgpu::MemoryHints::Performance,
+                },
+                None,
+            )
+            .await
+            .map_err(|e| format!("Failed to request GPU device: {e}"))
+    }
+
+    fn from_parts(
+        adapter: &wgpu::Adapter,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        surface: Option<wgpu::Surface<'static>>,
+        config: wgpu::SurfaceConfiguration,
+        clear_color: [f64; 4],
+    ) -> Self {
+        let msaa_supported = [config.format, DEPTH_FORMAT].iter().all(|f| {
+            adapter
+                .get_texture_format_features(*f)
+                .flags
+                .sample_count_supported(PREFERRED_SAMPLE_COUNT)
+        });
+        let sample_count = if msaa_supported {
+            PREFERRED_SAMPLE_COUNT
+        } else {
+            1
+        };
+
+        let depth_view =
+            Self::create_depth_view(&device, config.width, config.height, sample_count);
+        let msaa_view = Self::create_msaa_view(&device, &config, sample_count);
+
 
         let camera_uniform = CameraUniform {
             view_proj: ab_math::Mat4::IDENTITY.to_cols_array_2d(),
@@ -237,7 +325,10 @@ impl Renderer {
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
-            multisample: wgpu::MultisampleState::default(),
+            multisample: wgpu::MultisampleState {
+                count: sample_count,
+                ..Default::default()
+            },
             multiview: None,
             cache: None,
         });
@@ -250,7 +341,13 @@ impl Renderer {
             mapped_at_creation: false,
         });
 
-        let human_pbr = HumanPbrPipeline::new(&device, &queue, config.format, DEPTH_FORMAT);
+        let human_pbr = HumanPbrPipeline::new(
+            &device,
+            &queue,
+            config.format,
+            DEPTH_FORMAT,
+            sample_count,
+        );
 
         let mut renderer = Self {
             surface,
@@ -258,6 +355,8 @@ impl Renderer {
             queue,
             config,
             depth_view,
+            msaa_view,
+            sample_count,
             pipeline,
             camera_buffer,
             camera_bind_group,
@@ -275,7 +374,7 @@ impl Renderer {
         renderer.upload_mesh(&MeshData::plane());
         renderer.upload_mesh(&MeshData::uv_sphere(24, 16));
 
-        Ok(renderer)
+        renderer
     }
 
     pub fn upload_mesh(&mut self, data: &MeshData) -> MeshId {
@@ -316,11 +415,44 @@ impl Renderer {
         let height = height.min(max_dim);
         self.config.width = width;
         self.config.height = height;
-        self.surface.configure(&self.device, &self.config);
-        self.depth_view = Self::create_depth_view(&self.device, width, height);
+        if let Some(surface) = &self.surface {
+            surface.configure(&self.device, &self.config);
+        }
+        self.depth_view = Self::create_depth_view(&self.device, width, height, self.sample_count);
+        self.msaa_view = Self::create_msaa_view(&self.device, &self.config, self.sample_count);
     }
 
-    fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
+    fn create_msaa_view(
+        device: &wgpu::Device,
+        config: &wgpu::SurfaceConfiguration,
+        sample_count: u32,
+    ) -> Option<wgpu::TextureView> {
+        if sample_count <= 1 {
+            return None;
+        }
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("msaa_color_texture"),
+            size: wgpu::Extent3d {
+                width: config.width.max(1),
+                height: config.height.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count,
+            dimension: wgpu::TextureDimension::D2,
+            format: config.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        Some(texture.create_view(&wgpu::TextureViewDescriptor::default()))
+    }
+
+    fn create_depth_view(
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        sample_count: u32,
+    ) -> wgpu::TextureView {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("depth_texture"),
             size: wgpu::Extent3d {
@@ -329,7 +461,7 @@ impl Renderer {
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
-            sample_count: 1,
+            sample_count,
             dimension: wgpu::TextureDimension::D2,
             format: DEPTH_FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -347,6 +479,7 @@ impl Renderer {
             .update_mesh_vertices(&self.queue, mesh_id, vertices);
     }
 
+    /// Renders one frame to the window surface and presents it.
     pub fn render(
         &mut self,
         camera: &Camera3D,
@@ -354,6 +487,90 @@ impl Renderer {
         human_light_rig: &HumanLightRig,
         human_draws: &[HumanDrawCall],
     ) -> Result<(), wgpu::SurfaceError> {
+        let Some(surface) = &self.surface else {
+            return Ok(());
+        };
+        let frame = surface.get_current_texture()?;
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let encoder = self.encode_frame(&view, camera, items, human_light_rig, human_draws);
+        self.queue.submit(Some(encoder.finish()));
+        frame.present();
+        Ok(())
+    }
+
+    /// Renders one frame offscreen and returns tightly packed 8-bit RGBA (or BGRA, matching the
+    /// renderer's color format; headless renderers always use RGBA) rows, top to bottom.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn render_to_rgba(
+        &mut self,
+        camera: &Camera3D,
+        items: &[DrawItem],
+        human_light_rig: &HumanLightRig,
+        human_draws: &[HumanDrawCall],
+    ) -> Vec<u8> {
+        let (width, height) = self.size();
+        let size = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        let target = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("headless_target"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.config.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self.encode_frame(&view, camera, items, human_light_rig, human_draws);
+
+        let row = width * 4;
+        let padded_row = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("headless_readback"),
+            size: u64::from(padded_row) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            size,
+        );
+        self.queue.submit(Some(encoder.finish()));
+
+        let slice = readback.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |result| {
+            result.expect("headless readback buffer mapping failed");
+        });
+        self.device.poll(wgpu::Maintain::Wait);
+        let data = slice.get_mapped_range();
+        data.chunks_exact(padded_row as usize)
+            .flat_map(|r| &r[..row as usize])
+            .copied()
+            .collect()
+    }
+
+    fn encode_frame(
+        &mut self,
+        output: &wgpu::TextureView,
+        camera: &Camera3D,
+        items: &[DrawItem],
+        human_light_rig: &HumanLightRig,
+        human_draws: &[HumanDrawCall],
+    ) -> wgpu::CommandEncoder {
         let camera_uniform = CameraUniform {
             view_proj: camera.view_projection_matrix().to_cols_array_2d(),
             camera_pos: [camera.eye.x, camera.eye.y, camera.eye.z, 1.0],
@@ -414,13 +631,9 @@ impl Renderer {
                 camera,
                 human_light_rig,
                 human_draws,
+                self.config.height,
             );
         }
-
-        let frame = self.surface.get_current_texture()?;
-        let view = frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
 
         let mut encoder = self
             .device
@@ -436,8 +649,8 @@ impl Renderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("lit_3d_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
+                    view: self.msaa_view.as_ref().unwrap_or(output),
+                    resolve_target: self.msaa_view.as_ref().map(|_| output),
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
                             r: self.clear_color[0],
@@ -478,8 +691,6 @@ impl Renderer {
             }
         }
 
-        self.queue.submit(Some(encoder.finish()));
-        frame.present();
-        Ok(())
+        encoder
     }
 }
