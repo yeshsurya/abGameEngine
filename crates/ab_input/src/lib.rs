@@ -20,6 +20,10 @@ pub enum KeyCode {
     Enter,
     Escape,
     Shift,
+    Tab,
+    Key1,
+    Key2,
+    Key3,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

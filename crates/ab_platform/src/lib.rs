@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use ab_ecs::Scene;
+use ab_ecs::{DrawItem, Scene};
 use ab_input::{InputState, KeyCode, PointerButton};
 use ab_math::{Camera3D, Vec2};
 use ab_render::Renderer;
@@ -44,6 +44,8 @@ pub struct AppContext {
     pub scene: Scene,
     pub camera: Camera3D,
     pub input: InputState,
+    /// Per-frame instanced draw items (e.g. particle systems) appended without ECS overhead.
+    pub frame_draw_items: Vec<DrawItem>,
     pub viewport: (u32, u32),
     pub elapsed: f32,
     pub frame_count: u64,
@@ -57,6 +59,7 @@ impl AppContext {
             scene: Scene::new(),
             camera,
             input: InputState::new(),
+            frame_draw_items: Vec::new(),
             viewport: (width, height),
             elapsed: 0.0,
             frame_count: 0,
@@ -125,7 +128,8 @@ impl<G: Game> AppRunner<G> {
         self.game.update(&mut self.ctx, dt);
 
         if let Some(renderer) = self.renderer.as_mut() {
-            let draw_items = self.ctx.scene.collect_draw_items();
+            let mut draw_items = self.ctx.scene.collect_draw_items();
+            draw_items.append(&mut self.ctx.frame_draw_items);
             match renderer.render(&self.ctx.camera, &draw_items) {
                 Ok(()) => {}
                 Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
@@ -350,6 +354,10 @@ fn map_key(code: WinitKey) -> Option<KeyCode> {
         WinitKey::Enter => Some(KeyCode::Enter),
         WinitKey::Escape => Some(KeyCode::Escape),
         WinitKey::ShiftLeft | WinitKey::ShiftRight => Some(KeyCode::Shift),
+        WinitKey::Tab => Some(KeyCode::Tab),
+        WinitKey::Digit1 => Some(KeyCode::Key1),
+        WinitKey::Digit2 => Some(KeyCode::Key2),
+        WinitKey::Digit3 => Some(KeyCode::Key3),
         _ => None,
     }
 }
