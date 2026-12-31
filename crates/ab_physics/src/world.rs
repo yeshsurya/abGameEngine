@@ -4,6 +4,7 @@ use ab_math::gravity::world_gravity::EARTH;
 use ab_math::{DVec3, Gravity};
 
 use crate::ground::Ground;
+use crate::lava::Lava;
 use crate::metal::MetalFrame;
 use crate::rigid::{RigidBody, RigidWorld};
 use crate::sea::Sea;
@@ -22,6 +23,8 @@ pub struct PhysicsWorld {
     pub sea: Option<Sea>,
     /// Soil that bodies sink into. Turn the floor of `rigid` off, or place it below.
     pub ground: Option<Ground>,
+    /// Lava on the ground.
+    pub lava: Option<Lava>,
     /// Air that moves and slows things. Without it they move as in a vacuum.
     pub wind: Option<Wind>,
     /// Wings of bodies. The air then acts on a winged body through its wings alone.
@@ -136,6 +139,9 @@ impl PhysicsWorld {
         let pull = gravity.at(DVec3::ZERO).length();
         if let Some(ground) = &mut self.ground {
             ground.step(dt as f32);
+            if let Some(lava) = &mut self.lava {
+                lava.step(dt as f32, ground);
+            }
             ground.meet(&mut self.rigid.bodies);
         }
         for _ in 0..parts {
@@ -155,6 +161,9 @@ impl PhysicsWorld {
                     sea.carry(h, k % 4 == 0, &mut self.rigid.bodies);
                 }
                 if let Some(ground) = &mut self.ground {
+                    if let Some(lava) = &self.lava {
+                        lava.carry(h, pull, ground, &mut self.rigid.bodies);
+                    }
                     ground.carry(h, pull, &mut self.rigid.bodies);
                 }
                 if let Some(wind) = &self.wind {

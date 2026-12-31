@@ -98,7 +98,7 @@ fn fs_fire(in: FireOutput) -> @location(0) vec4<f32> {
     if (in.kind.x > 0.5) {
         // Smoke.
         // Large puffs hold more curls than small ones.
-        let p = in.uv * (3.2 + 1.3 * sqrt(in.size.x)) + vec2<f32>(seed, seed * 0.7 - time * 0.10);
+        let p = in.uv * (3.2 + 1.3 * min(sqrt(in.size.x), 3.2)) + vec2<f32>(seed, seed * 0.7 - time * 0.10);
         let r = x * x + (y * 2.0 - 1.0) * (y * 2.0 - 1.0);
         // The sheet is twice as wide as the puff, whose shade falls off as a bell curve. Curls move smoke about but add none.
         let curls = billows(p + vec2<f32>(billows(p * 0.9 + 4.0), billows(p * 0.9 + 9.0)) * 1.3);

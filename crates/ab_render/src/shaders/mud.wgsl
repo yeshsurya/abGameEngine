@@ -57,7 +57,13 @@ fn fs_ground(in: GroundOutput) -> @location(0) vec4<f32> {
     let thick = smoothstep(0.18, 0.42, share);
     let covered = smoothstep(0.0004, 0.0030, deep);
     let rough_bed = mix(1.0, 0.35, smear) * 0.022 * near;
-    let ground_n = normalize(base - vec3<f32>(slope.x, 0.0, slope.y) * rough_bed);
+    // Wind draws ripples across its way in dry sand, a hand apart, gentle on the windy side.
+    let blows = obj.sss_and_detail.xyz;
+    let along = dot(in.world_pos.xz, blows.xy) + (patches(in.world_pos.xz * 1.1) + 0.4 * patches(in.world_pos.xz * 3.7)) * 0.22;
+    let wave = fract(along / 0.13);
+    let ripple_rise = select(-0.75, 0.25, wave < 0.75) * smoothstep(0.0, 0.12, abs(wave - 0.75)) * smoothstep(0.0, 0.08, min(wave, 1.0 - wave));
+    let ripples = blows.z * (1.0 - smoothstep(0.10, 0.30, wet)) * smoothstep(0.80, 0.97, base.y) / (1.0 + dist * dist * 0.012);
+    let ground_n = normalize(base - vec3<f32>(slope.x, 0.0, slope.y) * rough_bed - vec3<f32>(blows.x, 0.0, blows.y) * ripple_rise * ripples * 0.8);
 
     // Soil darkens as it gets wet: light enters the water film and is caught.
     var soil = in.color * (0.72 + 0.56 * here);

@@ -5,6 +5,8 @@
 //! - [`fire`]: flames, embers and sparks on wood.
 //! - [`smoke`]: soot, tar and steam that rise, bend, mix and dim the light.
 //! - [`ground`]: soil that soaks, bears, slides, flows as mud and washes away.
+//! - [`dunes`]: wind that moves sand and raises dust; [`grains`]: loose sand, dry, damp and flooded.
+//! - [`lava`]: lava that flows, crusts over, glows and sets.
 //! - [`rigid`]: boxes, spheres, capsules and convex hulls that collide, stack, slide and roll.
 //! - [`metal`]: bars, tubes, frames and sheets that flex, stay bent and break.
 //! - [`water`]: tanks and pools of real water that splash, slosh and push things around.
@@ -23,8 +25,11 @@
 //! it is no substitute for engineering analysis.
 
 pub mod air;
+pub mod dunes;
 pub mod fire;
+pub mod grains;
 pub mod ground;
+pub mod lava;
 pub mod lightning;
 pub mod material;
 pub mod metal;
@@ -41,8 +46,11 @@ pub mod wing;
 pub mod wood;
 pub mod world;
 
+pub use dunes::{Drift, DustStorm};
 pub use fire::Fire;
+pub use grains::Grains;
 pub use ground::Ground;
+pub use lava::Lava;
 pub use lightning::Lightning;
 pub use material::{Metal, ROOM_TEMPERATURE};
 pub use metal::{MetalFrame, Section};

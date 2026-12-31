@@ -295,7 +295,7 @@ mod tests {
         let t = Tongue { from: DVec3::X * -0.2, to: DVec3::X * 0.2, tip: DVec3::Y * 0.5, width: 0.1, power: 9000.0 };
         let s = Spark { position: DVec3::Y, velocity: DVec3::Y, size: 0.002, left: 1.0 };
         let mut smoke = Smoke::new(1.0, 10);
-        let mix = ab_physics::smoke::Mix { soot: 0.001, tar: 0.01, water: 0.0 };
+        let mix = ab_physics::smoke::Mix { soot: 0.001, tar: 0.01, water: 0.0, dust: 0.0 };
         smoke.feed(&[ab_physics::smoke::Source { at: DVec3::Y, width: 0.1, heat: 1000.0, mix }], 1.0);
         let m = fire_mesh(&[t], &smoke, &[s], Vec3::Y, Vec3::Z * 3.0, Vec3::NEG_Z);
         assert_eq!(m.vertices.len(), 4 * (3 + 1 + 1));

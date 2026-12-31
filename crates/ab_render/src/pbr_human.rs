@@ -89,6 +89,8 @@ pub enum ShaderMode {
     Fire = 13,
     /// Soil, puddles and mud, with the state of each spot in the mesh; see `mud.wgsl`.
     Ground = 14,
+    /// Lava with its crust; see `lava.wgsl`.
+    Lava = 15,
 }
 
 /// Physically-based material parameters for human skin, eyes, hair, and standard props/clothing.
@@ -266,9 +268,19 @@ impl HumanMaterial {
         }
     }
 
+    /// Lava. Its state comes with the mesh.
+    pub fn lava(time: f32) -> Self {
+        Self { shader_mode: ShaderMode::Lava, ..Self::ground(time) }
+    }
+
+    /// Dry sand in wind, with ripples `strength` (0..1) strong across `toward`.
+    pub fn windy_sand(time: f32, toward: [f32; 2], strength: f32) -> Self {
+        Self { sss_color: [toward[0], toward[1], strength], ..Self::ground(time) }
+    }
+
     /// Soil, puddles and mud. Colors and state come with the mesh.
     pub fn ground(time: f32) -> Self {
-        Self { shader_mode: ShaderMode::Ground, ao_strength: 1.0, curvature_scale: time % 1000.0, ..Self::standard([1.0; 4]) }
+        Self { shader_mode: ShaderMode::Ground, sss_color: [0.0; 3], ao_strength: 1.0, curvature_scale: time % 1000.0, ..Self::standard([1.0; 4]) }
     }
 
     /// Flames, smoke and sparks. Their colors come with the mesh.
@@ -531,6 +543,7 @@ pub struct HumanPbrPipeline {
     water_pipeline: wgpu::RenderPipeline,
     leaf_shadow_pipeline: wgpu::RenderPipeline,
     ground_pipeline: wgpu::RenderPipeline,
+    lava_pipeline: wgpu::RenderPipeline,
     wood_pipeline: wgpu::RenderPipeline,
     fire_pipeline: wgpu::RenderPipeline,
     grass_pipeline: wgpu::RenderPipeline,
@@ -972,7 +985,8 @@ impl HumanPbrPipeline {
                     include_str!("shaders/plants.wgsl"),
                     include_str!("shaders/fire.wgsl"),
                     "\n",
-                    include_str!("shaders/mud.wgsl")
+                    include_str!("shaders/mud.wgsl"),
+                    include_str!("shaders/lava.wgsl")
                 )
                 .into(),
             ),
@@ -1086,6 +1100,7 @@ impl HumanPbrPipeline {
 
         let wood_pipeline = plant_pipeline("wood_pipeline", "vs_main", "fs_wood", Some(wgpu::Face::Back));
         let ground_pipeline = plant_pipeline("ground_pipeline", "vs_ground", "fs_ground", Some(wgpu::Face::Back));
+        let lava_pipeline = plant_pipeline("lava_pipeline", "vs_ground", "fs_lava", Some(wgpu::Face::Back));
         let fire_pipeline = make_scene_pipeline(
             "fire_pipeline",
             "vs_fire",
@@ -1099,6 +1114,7 @@ impl HumanPbrPipeline {
         Self {
             wood_pipeline,
             ground_pipeline,
+            lava_pipeline,
             fire_pipeline,
             leaf_shadow_pipeline,
             grass_pipeline,
@@ -1359,6 +1375,7 @@ impl HumanPbrPipeline {
                 ShaderMode::Wood => &self.wood_pipeline,
                 ShaderMode::Fire => &self.fire_pipeline,
                 ShaderMode::Ground => &self.ground_pipeline,
+                ShaderMode::Lava => &self.lava_pipeline,
                 _ => &self.scene_pipeline,
             });
             pass.set_bind_group(1, &slot.bind_group, &[]);

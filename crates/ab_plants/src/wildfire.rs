@@ -363,7 +363,7 @@ impl TreeFire {
             // Leaves that heat up give off steam, and scorched ones some tar.
             let boils = if l.left > 0.0 && !l.burning && l.warmed > 200_000.0 { (gets * self.area * 0.33 * l.left / 2.6e6).max(0.0) } else { 0.0 };
             let dries = boils.min(self.moisture * l.left / 5.0);
-            l.smoke = Mix { soot: 0.0, tar: 0.01 * dries, water: dries };
+            l.smoke = Mix { soot: 0.0, tar: 0.01 * dries, water: dries, dust: 0.0 };
             if l.burning {
                 // Gone within half a minute, more slowly when damp.
                 let lasts = 9.0 * (1.0 + self.moisture);

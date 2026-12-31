@@ -9,7 +9,7 @@
 //! - a soaked slope loses its hold, slides, and goes on as mud.
 //!
 //! Bodies sink until the ground bears them. They push soil aside, so wheels leave ruts and feet leave prints, and those fill
-//! with water. Wet fine soil gives little grip, but holds on to what is pulled out of it.
+//! with water. Stones dam and part what flows, sink in thin mud, and rest in mud that is stiff enough. Wet fine soil gives little grip, but holds on to what is pulled out of it.
 //!
 //! Sources:
 //! - Soaking: Green & Ampt, with pores, suction and speeds that Rawls, Brakensiek & Miller (1983) measured for each kind of soil; how
@@ -18,13 +18,13 @@
 //! - What ground bears: Terzaghi and Meyerhof. When slopes slide: the formula for a long even slope.
 //! - Stiffness of mud by its share of soil: O'Brien & Julien (1988), sample "Glenwood 4", as used by FLO-2D.
 //! - Flow: the shallow water formula of Bates et al. (2010) with the resistance of O'Brien, Julien & Fullerton (1993).
+//! - Stones in mud: Beris et al. (1985): a ball sinks only if its weight in the mud beats 14 times the yield of the mud on its cross-section.
 //! - Settling: Ferguson & Church (2004). Lifting of grains: van Rijn (1984); of clay: Partheniades (1965); both from memory.
 //!
 //! Estimates: limits, cohesion and wear of the four soils, which are typical of each kind; hold by suction in half-dry soil; suction
 //! on what is pulled out. Soil under a foot is only pushed aside, though dry soil also packs.
 //!
-//! Limits: flow has no momentum of its own beyond that of its place, so fast mud does not climb as far up as it should; bodies
-//! feel flow but do not dam it; soil has no layers and no roots, and does not swell or crack.
+//! Limits: flow has no momentum of its own beyond that of its place, so fast mud does not climb as far up as it should; soil has no layers and no roots, and does not swell or crack.
 
 use ab_math::DVec3;
 
@@ -96,7 +96,9 @@ impl Soil {
     pub fn damp_hold(&self, wet: f32) -> f32 {
         let s = wet.clamp(0.02, 1.0);
         let pull = WATER * G * self.suction * (s.powi(-4) - 1.0) * s * self.friction;
-        pull.min(2500.0 + 60_000.0 * self.fine) * (s / (s + 0.05 * (1.0 - self.fine)))
+        // A trace of water is not enough to join grains of sand.
+        let joins = ((s - 0.02) / (s + 0.03)).max(0.0);
+        pull.min(2500.0 + 60_000.0 * self.fine) * (joins * (1.0 - self.fine) + self.fine)
     }
 
     /// Pressure that the ground bears below something `wide` m across that has sunk in `deep` m, Pa.
@@ -170,6 +172,8 @@ pub struct Column {
     pub silt: f32,
     /// How much its surface has been worked by feet and wheels, 0..1, for looks.
     pub worked: f32,
+    /// How far a body closes it to flow, 0..1.
+    pub shut: f32,
 }
 
 impl Column {
@@ -187,6 +191,41 @@ struct Print {
     /// Outward side of the body, in its frame.
     out: DVec3,
     area: f64,
+}
+
+/// What a body is bathed in.
+#[derive(Clone, Copy, Debug, Default)]
+struct Bath {
+    /// Volume below the surface, m^3, and flow and share of soil times it.
+    volume: f64,
+    flow: DVec3,
+    share: f64,
+    /// Push of what is around, N s, and its twist.
+    lift: DVec3,
+    twist: DVec3,
+}
+
+impl Bath {
+    /// Drag of water or mud. Mud holds a body until enough force pulls at it.
+    fn hold(&self, b: &mut RigidBody, h: f64, gravity: f64) {
+        let share = (self.share / self.volume) as f32;
+        let density = f64::from(mud_density(share));
+        // A ball of the same volume.
+        let whole = b.volume();
+        let part = (self.volume / whole).min(1.0);
+        let r = (whole * 0.75 / std::f64::consts::PI).cbrt();
+        let front = std::f64::consts::PI * r * r * part;
+        // Gravity comes after this and is counted in.
+        let falls = DVec3::NEG_Y * gravity * h;
+        let slip = self.flow / self.volume - b.velocity - falls;
+        let rate = slip.length();
+        if rate < 1e-9 {
+            return;
+        }
+        let force = 14.0 * front * f64::from(mud_yield(share)) + 6.0 * std::f64::consts::PI * f64::from(mud_viscosity(share)) * r * part * rate + 0.45 * 0.5 * density * front * rate * rate;
+        b.velocity += slip * (force * h / (b.mass * rate)).min(0.98);
+        b.spin *= 1.0 - (force * h / (b.mass * rate)).min(0.5) * 0.5;
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -232,7 +271,7 @@ impl Ground {
             .map(|i| {
                 let (x, z) = (corner[0] + ((i % n) as f32 + 0.5) * cell, corner[1] + ((i / n) as f32 + 0.5) * cell);
                 let (top, deep) = shape(x, z);
-                Column { top, rock: top - deep, soil: 0, wet, deep_wet: wet, reach: 0.01, flow: 0.0, silt: 0.0, worked: 0.0 }
+                Column { top, rock: top - deep, soil: 0, wet, deep_wet: wet, reach: 0.01, flow: 0.0, silt: 0.0, worked: 0.0, shut: 0.0 }
             })
             .collect();
         Self {
@@ -467,7 +506,7 @@ impl Ground {
     }
 
     /// Walls that are too steep crumble.
-    fn crumble(&mut self) {
+    pub(crate) fn crumble(&mut self) {
         let [n, m] = self.count;
         for k in 0..m {
             for i in 0..n {
@@ -553,8 +592,8 @@ impl Ground {
             let from = if ya >= yb { a } else { b };
             let share = from.share();
             let density = mud_density(share);
-            // Averaging with the flow beside it keeps water calm; mud needs none.
-            let keep = if share < 0.15 { 0.85 } else { 1.0 };
+            // Averaging with the flow beside it keeps the surface calm.
+            let keep = 0.85;
             let pushed = keep * q + (1.0 - keep) * beside - G * deep * dt * (yb - ya) / dx;
             // Coarse mud holds by friction between its grains.
             let grains = (1.0 - fine) * ((share - 0.40) / 0.15).clamp(0.0, 1.0) * 0.5 * density * G * deep;
@@ -565,7 +604,8 @@ impl Ground {
             }
             let moved = pushed * (1.0 - holds / all);
             let drag = 3.0 * mud_viscosity(share) / (density * deep * deep) + G * ROUGH * ROUGH * q.hypot(across) / deep.powf(7.0 / 3.0);
-            (moved / (1.0 + dt * drag)).clamp(-most * deep, most * deep)
+            let open = (1.0 - a.shut).min(1.0 - b.shut);
+            (moved / (1.0 + dt * drag)).clamp(-most * deep, most * deep) * open
         };
         let along = |a: usize, b: usize, step: usize, low: bool, high: bool| 0.5 * (tilt(a, low.then(|| a - step), high.then(|| a + step)) + tilt(b, low.then(|| b - step), high.then(|| b + step)));
         let fine = |c: &Column| self.soils[c.soil as usize].fine;
@@ -736,6 +776,7 @@ impl Ground {
 
     /// Finds where bodies are close to the ground.
     pub(crate) fn meet(&mut self, bodies: &mut [RigidBody]) {
+        self.dam(bodies);
         let mut touches = std::mem::take(&mut self.touches);
         touches.resize_with(bodies.len(), Touch::default);
         for (b, t) in bodies.iter_mut().zip(&mut touches) {
@@ -767,7 +808,8 @@ impl Ground {
             for k in 0..nz as usize {
                 for i in 0..nx as usize {
                     let (x, z) = (low.x + (i as f64 + 0.5) * sx, low.z + (k as f64 + 0.5) * sz);
-                    let top = f64::from(self.height(x as f32, z as f32)) + 0.03;
+                    let above = self.slot(x as f32, z as f32).map_or(0.0, |i| self.columns[i].flow);
+                    let top = f64::from(self.height(x as f32, z as f32) + above) + 0.03;
                     if low.y > top {
                         continue;
                     }
@@ -810,7 +852,8 @@ impl Ground {
         let spring = 0.08 * b.mass / (h * h) / area;
         let damping = 0.5 * (spring * area * b.mass).sqrt() / area;
         let (mut impulse, mut twist) = (DVec3::ZERO, DVec3::ZERO);
-        let (mut pressed, mut middle, mut grip, mut deep) = (0.0, DVec3::ZERO, 0.0, 0.0_f64);
+        let (mut pressed, mut middle, mut grip) = (0.0, DVec3::ZERO, 0.0);
+        let mut bath = Bath::default();
         for p in &t.prints {
             let arm = b.rotation * p.at;
             let at = b.position + arm;
@@ -832,21 +875,22 @@ impl Ground {
             let v = b.velocity_at(at);
             let top = f64::from(c.top);
             // The layer on top lifts and drags like any fluid.
-            let under = (top + f64::from(c.flow) - at.y).min(f64::from(c.flow)).max(0.0);
+            // Mud that the body has pushed aside still stands around it.
+            let level = if c.shut > 0.3 { self.brim(i, t.wide) } else { c.top + c.flow };
+            let under = (f64::from(level) - at.y).min(f64::from(level - c.top)).max(0.0);
             if under > 0.002 {
                 let share = c.share();
                 let density = f64::from(mud_density(share));
                 let lift = density * gravity * under * p.area;
+                // It stands higher on the side that it comes from, and pushes.
+                let [a, c] = self.lean(i, t.wide);
+                let f = DVec3::new(-f64::from(a), 1.0, -f64::from(c)) * lift;
+                bath.lift += f * h;
+                bath.twist += arm.cross(f * h);
                 let [u, w] = self.speed(i);
-                let slip = DVec3::new(f64::from(u), 0.0, f64::from(w)) - v;
-                let rate = slip.length();
-                // On a front as high as it is deep there, and mud holds on besides.
-                let front = under * p.area.sqrt();
-                let drag = slip * (0.6 * density * rate + f64::from(mud_yield(share)) * 6.0 / (rate + 0.05)) * front;
-                let drag = drag.clamp_length_max(0.3 * b.mass * rate / h / t.prints.len() as f64);
-                let f = DVec3::Y * lift + drag;
-                impulse += f * h;
-                twist += arm.cross(f * h);
+                bath.volume += under * p.area;
+                bath.flow += DVec3::new(f64::from(u), 0.0, f64::from(w)) * under * p.area;
+                bath.share += f64::from(share) * under * p.area;
             }
             let mut sunk = top - at.y;
             let soft = c.wet > 0.85 && s.fine > 0.5;
@@ -883,19 +927,23 @@ impl Ground {
             pressed += push;
             middle += at * push;
             grip += f64::from(s.grip(c.wet, (push / p.area) as f32)) * p.area;
-            deep = deep.max(f64::from(below));
             // Soil that stands against its sides must be pushed on.
             if below > 0.01 {
                 let holds = 2.0 * s.stiffness(c.wet) * s.fine + s.density(c.wet) * G * below * (1.0 + 2.0 * (1.0 - s.fine));
                 grip += f64::from(holds * below * t.wide) / t.prints.len() as f64;
             }
         }
-        if impulse == DVec3::ZERO && pressed == 0.0 {
+        if impulse == DVec3::ZERO && pressed == 0.0 && bath.volume == 0.0 {
             return;
         }
-        let (dv, dw) = b.response(impulse, twist);
+        // What lies on top of a body presses it down again.
+        let part = (b.volume() / bath.volume.max(1e-9)).min(1.0);
+        let (dv, dw) = b.response(impulse + bath.lift * part, twist + bath.twist * part);
         b.velocity += dv;
         b.spin += dw;
+        if bath.volume > 0.0 {
+            bath.hold(b, h, gravity);
+        }
         if pressed <= 0.0 {
             return;
         }
@@ -922,6 +970,128 @@ impl Ground {
             let most = 0.4 * grip * f64::from(t.wide) * h;
             let j = (-b.spin.y / one).clamp(-most, most);
             b.spin += b.response(DVec3::ZERO, DVec3::Y * j).1;
+        }
+    }
+
+    /// Surface of what flows around a body that stands in it.
+    fn brim(&self, i: usize, wide: f32) -> f32 {
+        let [n, m] = self.count;
+        let (x, z) = ((i % n) as i32, (i / n) as i32);
+        let (mut sum, mut count) = (0.0, 0.0);
+        let r = (wide / self.cell).ceil().max(1.0) as i32;
+        for k in 1..=3 {
+            for (a, b) in [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, 1), (1, -1), (-1, -1)] {
+                let (p, q) = (x + a * r * k / 2, z + b * r * k / 2);
+                if p < 0 || q < 0 || p >= n as i32 || q >= m as i32 {
+                    continue;
+                }
+                let c = &self.columns[p as usize + q as usize * n];
+                if c.shut < 0.1 && c.flow > 0.002 {
+                    sum += c.top + c.flow;
+                    count += 1.0;
+                }
+            }
+            if count >= 4.0 {
+                break;
+            }
+        }
+        if count > 0.0 { sum / count } else { self.columns[i].top + self.columns[i].flow }
+    }
+
+    /// Slope of the surface of what flows around a body.
+    fn lean(&self, i: usize, wide: f32) -> [f32; 2] {
+        let [n, m] = self.count;
+        let r = (0.6 * wide / self.cell).ceil().max(1.0) as usize;
+        let (x, z) = (i % n, i / n);
+        let own = &self.columns[i];
+        let at = |x: usize, z: usize| {
+            let c = &self.columns[x + z * n];
+            // Dry spots around tell nothing.
+            if c.flow > 0.002 { c.top + c.flow } else { own.top + own.flow }
+        };
+        let (a, b, p, q) = (x.saturating_sub(r), (x + r).min(n - 1), z.saturating_sub(r), (z + r).min(m - 1));
+        [(at(b, z) - at(a, z)) / ((b - a).max(1) as f32 * self.cell), (at(x, q) - at(x, p)) / ((q - p).max(1) as f32 * self.cell)].map(|v| v.clamp(-0.8, 0.8))
+    }
+
+    /// Closes columns to flow where bodies stand in them, and moves what was there aside.
+    fn dam(&mut self, bodies: &[RigidBody]) {
+        for c in &mut self.columns {
+            c.shut = 0.0;
+        }
+        let [n, m] = self.count;
+        for b in bodies {
+            let (low, high) = b.bounds();
+            if !low.is_finite() || low.y < -500.0 {
+                continue;
+            }
+            let at = |v: f64, corner: f32, most: usize| (((v - f64::from(corner)) / f64::from(self.cell)).floor().max(0.0) as usize).min(most - 1);
+            let (i0, i1) = (at(low.x, self.corner[0], n), at(high.x, self.corner[0], n));
+            let (k0, k1) = (at(low.z, self.corner[1], m), at(high.z, self.corner[1], m));
+            let half = f64::from(self.cell) * 0.5;
+            let mut out = Vec::new();
+            for k in k0..=k1 {
+                for i in i0..=i1 {
+                    let j = i + k * n;
+                    let c = self.columns[j];
+                    // Mud closes over what has sunk.
+                    if c.flow < 0.002 || low.y > f64::from(c.top + c.flow) || high.y < f64::from(c.top + c.flow) {
+                        continue;
+                    }
+                    let [x, z] = self.place(j);
+                    let inside = b.distance(DVec3::new(f64::from(x), f64::from(c.top + 0.5 * c.flow), f64::from(z))).0;
+                    let shut = ((half * 0.6 - inside) / (half * 1.2)).clamp(0.0, 1.0) as f32;
+                    if shut > 0.0 {
+                        self.columns[j].shut = self.columns[j].shut.max(shut);
+                        out.push(j);
+                    }
+                }
+            }
+            // The body takes the place of what flows, which wells up around it.
+            let middle = [b.position.x as f32, b.position.z as f32];
+            for j in out {
+                let shut = self.columns[j].shut;
+                if shut < 0.5 {
+                    continue;
+                }
+                let [x, z] = self.place(j);
+                let way = [(x - middle[0]), (z - middle[1])];
+                let long = way[0].hypot(way[1]).max(1e-4);
+                let mut to = None;
+                for s in 1..40 {
+                    let r = s as f32 * self.cell;
+                    match self.slot(x + way[0] / long * r, z + way[1] / long * r) {
+                        Some(o) if self.columns[o].shut < 0.5 => {
+                            to = Some(o);
+                            break;
+                        }
+                        Some(_) => {}
+                        None => break,
+                    }
+                }
+                let Some(o) = to else { continue };
+                // A film stays, so that it can come back.
+                let mut p = DVec3::new(f64::from(x), low.y, f64::from(z));
+                for _ in 0..8 {
+                    p.y += b.distance(p).0.max(0.0);
+                }
+                let mut q = DVec3::new(p.x, high.y, p.z);
+                for _ in 0..8 {
+                    q.y -= b.distance(q).0.max(0.0);
+                }
+                if q.y < f64::from(self.brim(j, 2.0 * self.cell)) + 0.01 {
+                    // Mud closes over a stone that is under it.
+                    self.columns[j].shut = 0.0;
+                    continue;
+                }
+                // What lies below it stays.
+                let c = &mut self.columns[j];
+                let gap = ((p.y - f64::from(c.top)) as f32).max(0.003);
+                let (all, silt) = ((c.flow - gap).max(0.0) * 0.3, c.share());
+                c.flow -= all;
+                c.silt -= all * silt;
+                self.columns[o].flow += all;
+                self.columns[o].silt += all * silt;
+            }
         }
     }
 
@@ -1165,6 +1335,51 @@ mod tests {
         println!("pond clears from {:.1} to {:.2} g/l in ten minutes, silt sinks {:.2} mm/s", start * 2650.0, pond.columns[8].share() * 2650.0, SILT.sinks() * 1000.0);
         assert!(pond.columns[8].share() < 0.2 * start);
         assert!((SAND.sinks() - 0.038).abs() < 0.008);
+    }
+
+    #[test]
+    fn stones_sink_in_thin_mud_and_rest_in_thick() {
+        // Beris: it rests if 1.5 yield / (radius x difference in weight) is above 0.143.
+        let drop = |share: f32, r: f64| {
+            let mut w = PhysicsWorld::with_ground(flat(SOLID, 1.0, 30, 0.1));
+            let g = w.ground.as_mut().unwrap();
+            g.pour(0.0, 0.0, 5.0, 0.6, share);
+            w.add_body(RigidBody::new(Shape::Sphere { radius: r }, MILD_STEEL, DVec3::Y * (0.62 - r), DQuat::IDENTITY).with_density(2600.0));
+            (0..600).for_each(|_| w.step(1.0 / 60.0));
+            let y = w.rigid.bodies[0].position.y - r;
+            let number = 1.5 * f64::from(mud_yield(share)) / (r * 9.81 * (2600.0 - f64::from(mud_density(share))));
+            println!("stone of {:.0} cm in {share} mud: {:.0} cm above the bed after 10 s; number {number:.3}", r * 200.0, y * 100.0);
+            (y, number)
+        };
+        for (share, r) in [(0.30, 0.10), (0.44, 0.10), (0.50, 0.10), (0.50, 0.20), (0.54, 0.16)] {
+            let (y, number) = drop(share, r);
+            if number > 0.17 {
+                assert!(y > 0.15, "should rest");
+            } else if number < 0.11 {
+                assert!(y < 0.05, "should sink");
+            }
+        }
+    }
+
+    #[test]
+    fn a_boulder_dams_a_stream() {
+        let mut w = PhysicsWorld::with_ground(Ground::new([0.0, 0.0], 0.1, [60, 9], SOLID, 1.0, |x, _| (-0.02 * x, 1.0)));
+        w.ground.as_mut().unwrap().open = [false, true, false, false];
+        let run = |w: &mut PhysicsWorld| {
+            for _ in 0..60 * 30 {
+                for k in 0..9 {
+                    w.ground.as_mut().unwrap().columns[k * 60].flow += 0.02 / 60.0 / 0.1;
+                }
+                w.step(1.0 / 60.0);
+            }
+            let g = w.ground.as_ref().unwrap();
+            (g.columns[22 + 4 * 60].flow, g.columns[40 + 4 * 60].flow)
+        };
+        let free = run(&mut w);
+        w.add_body(RigidBody::new(Shape::Cuboid { half: DVec3::new(0.15, 0.4, 0.35) }, MILD_STEEL, DVec3::new(2.8, 0.2, 0.45), DQuat::IDENTITY).fixed());
+        let dammed = run(&mut w);
+        println!("above the boulder {:.0} mm deep, then {:.0}; below {:.0}, then {:.0}", free.0 * 1e3, dammed.0 * 1e3, free.1 * 1e3, dammed.1 * 1e3);
+        assert!(dammed.0 > 1.5 * free.0 && (dammed.1 / free.1 - 1.0).abs() < 0.6);
     }
 
     fn drop_box(soil: Soil, wet: f32, mass: f64) -> (f64, f64, PhysicsWorld) {

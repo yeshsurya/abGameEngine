@@ -21,6 +21,9 @@
 //! - Rise: Briggs (1969, 1984), taking in air at 0.08 of the speed along the plume and 0.6 of that across it.
 //! - How far one sees, 3 / shade for things that do not shine and 8 for lamps: Jin.
 //!
+//! - Dust: 0.6 m^2 of shade for each gram (typical, from memory); it throws back 0.77 to 0.95 of green light, Ryder et al. (2013).
+//! - Rain washes dust out at 8.4e-5 R^0.79 per second, with R in mm/h (from memory).
+//!
 //! Estimates: how much light soot throws back (a fifth), how blue tar is, tar that slips through flames and that burning neighbors use
 //! up, smoke of glowing char, the size of water droplets, and how thick smoke looks from its make-up (a two-stream formula).
 //!
@@ -52,19 +55,21 @@ pub struct Mix {
     pub soot: f64,
     pub tar: f64,
     pub water: f64,
+    /// Mineral dust, as from a desert.
+    pub dust: f64,
 }
 
 impl std::ops::Add for Mix {
     type Output = Self;
     fn add(self, o: Self) -> Self {
-        Self { soot: self.soot + o.soot, tar: self.tar + o.tar, water: self.water + o.water }
+        Self { soot: self.soot + o.soot, tar: self.tar + o.tar, water: self.water + o.water, dust: self.dust + o.dust }
     }
 }
 
 impl std::ops::Mul<f64> for Mix {
     type Output = Self;
     fn mul(self, k: f64) -> Self {
-        Self { soot: self.soot * k, tar: self.tar * k, water: self.water * k }
+        Self { soot: self.soot * k, tar: self.tar * k, water: self.water * k, dust: self.dust * k }
     }
 }
 
@@ -90,6 +95,7 @@ impl Mix {
             // Even good flames let a little through.
             tar: tar_share(skin) * left + 0.002 * gas * burns + 0.002 * glowing,
             water: steam + 0.55 * gas * burns,
+            dust: 0.0,
         }
     }
 
@@ -97,12 +103,12 @@ impl Mix {
     pub fn of_leaves(burned: f64, moisture: f64) -> Self {
         let damp = ((moisture - 0.06) / 1.04).clamp(0.0, 1.0);
         let all = 0.0067 + (0.0185 - 0.0067) * damp;
-        Self { soot: 0.00053 * burned, tar: (all - 0.00053) * burned, water: (0.55 + moisture) * burned }
+        Self { soot: 0.00053 * burned, tar: (all - 0.00053) * burned, water: (0.55 + moisture) * burned, dust: 0.0 }
     }
 
-    /// Soot and tar.
+    /// All but water.
     pub fn dry(&self) -> f64 {
-        self.soot + self.tar
+        self.soot + self.tar + self.dust
     }
 
     /// Shade that it casts, m^2, in red, green and blue, and how much of that is light thrown back, m^2. `droplets` is the
@@ -115,8 +121,10 @@ impl Mix {
             let soot = 8700.0 * self.soot * (633.0 / nm);
             let tar_back = 4360.0 * self.tar * (550.0 / nm).powf(1.4);
             let tar_takes = 40.0 * self.tar * (550.0 / nm).powf(4.5);
-            all[k] = soot + tar_back + tar_takes + water;
-            back[k] = 0.2 * soot + tar_back + water;
+            // Dust grains are larger than light waves: all colors alike are stopped, but iron in them takes blue.
+            let dust = 600.0 * self.dust;
+            all[k] = soot + tar_back + tar_takes + water + dust;
+            back[k] = 0.2 * soot + tar_back + water + dust * [0.97, 0.91, 0.80][k];
         }
         (all, back)
     }
@@ -133,6 +141,11 @@ impl Mix {
             ((1.0 - g) / (1.0 + g)) as f32
         })
     }
+}
+
+/// Share of dust that rain, mm/h, takes out of the air in a second.
+pub fn washout(rain: f64) -> f64 {
+    8.4e-5 * rain.max(0.0).powf(0.79)
 }
 
 /// How far one sees things that do not shine, m, in smoke that takes this share of light per meter. Lamps are seen
@@ -176,6 +189,11 @@ pub struct Puff {
 }
 
 impl Puff {
+    /// A puff that something else moves.
+    pub fn still(position: DVec3, radius: f64, mix: Mix, seed: f32) -> Self {
+        Self { position, velocity: DVec3::ZERO, lasts: 1.0, flow: 1.0, warmth: 0.0, mix, droplets: 0.0, radius, age: 1e6, seed }
+    }
+
     /// Shade for each meter of the way through its middle, in green.
     fn thickness(&self) -> f64 {
         self.mix.shade(self.droplets).0[1] / (std::f64::consts::PI.powf(1.5) * self.radius.powi(3))
@@ -200,6 +218,9 @@ pub struct Smoke {
     /// How much warmer the air gets, counting out what thinner air loses, K/m: 0 by day, 0.01 to 0.05 on calm nights. Smoke levels off
     /// sooner in such air.
     pub layering: f64,
+    /// Rain, mm/h, which washes the air, and how many times faster than real it does.
+    pub rain: f64,
+    pub haste: f64,
     due: f64,
     waiting: Mix,
     seed: u32,
@@ -207,7 +228,7 @@ pub struct Smoke {
 
 impl Default for Smoke {
     fn default() -> Self {
-        Self { puffs: Vec::new(), rate: 8.0, most: 200, temperature: 288.0, humidity: 0.6, layering: 0.0, due: 0.0, waiting: Mix::default(), seed: 77 }
+        Self { puffs: Vec::new(), rate: 8.0, most: 200, temperature: 288.0, humidity: 0.6, layering: 0.0, rain: 0.0, haste: 1.0, due: 0.0, waiting: Mix::default(), seed: 77 }
     }
 }
 
@@ -304,8 +325,10 @@ impl Smoke {
         let h = dt / n;
         let stirs = wind.map_or(0.0, |w| 0.12 * w.gust_strength());
         let damp = f64::from(saturation(self.temperature as f32, 101_325.0));
+        let washed = (-washout(self.rain) * self.haste * dt).exp();
         let mut puffs = std::mem::take(&mut self.puffs);
         for p in &mut puffs {
+            (p.mix.dust, p.mix.soot, p.mix.tar) = (p.mix.dust * washed, p.mix.soot * washed, p.mix.tar * washed);
             for _ in 0..n as usize {
                 let blows = wind.map_or(DVec3::ZERO, |w| w.at(p.position));
                 let speed = p.velocity.length().max(0.05);
@@ -436,7 +459,7 @@ mod tests {
     use ab_math::DQuat;
 
     fn source(heat: f64) -> Source {
-        Source { at: DVec3::Y * 0.5, width: 0.0, heat, mix: Mix { soot: 0.0, tar: 0.1, water: 0.0 } }
+        Source { at: DVec3::Y * 0.5, width: 0.0, heat, mix: Mix { tar: 0.1, ..Default::default() } }
     }
 
     fn steady(speed: f64) -> Wind {
@@ -497,7 +520,7 @@ mod tests {
 
     #[test]
     fn colors_are_those_of_real_smoke() {
-        let kg = |soot, tar, water| Mix { soot, tar, water };
+        let kg = |soot, tar, water| Mix { soot, tar, water, dust: 0.0 };
         let black = kg(1.0, 0.0, 0.0).whiteness(0.0);
         let tar = kg(0.0, 1.0, 0.0);
         let cream = tar.whiteness(0.0);

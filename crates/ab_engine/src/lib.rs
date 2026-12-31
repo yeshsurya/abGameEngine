@@ -15,6 +15,7 @@ pub use log;
 pub mod character;
 pub mod clouds;
 pub mod cloth;
+pub mod earth;
 pub mod ground;
 pub mod metal;
 pub mod plants;
@@ -26,6 +27,7 @@ pub mod prelude {
     pub use crate::character::{muscle_mesh, skeleton_debug_mesh, Character};
     pub use crate::cloth::cloth_mesh;
     pub use crate::clouds::{cloud_volume, LiveSky};
+    pub use crate::earth::{dusty_light, grains_mesh, lava_draw, lava_mesh, with_dust};
     pub use crate::ground::{ground_draw, ground_mesh};
     pub use crate::metal::{metal_mesh, shape_mesh};
     pub use crate::timber::{beam_mesh, fire_mesh, smoke_shadow, timber_draw, timber_look, timber_mesh};
@@ -47,7 +49,7 @@ pub mod prelude {
     };
     pub use ab_physics::{
         ConvexHull, Metal, MetalFrame, MetalWorld, PhysicsWorld, RigidBody, RigidWorld, Sea, Section, Shape, Sky,
-        SkyReport, SkySetup, Sounding, Water, AirFlow, Wind, Region, Climate, Lightning, Fire, Ground, Timber, Wood,
+        SkyReport, SkySetup, Sounding, Water, AirFlow, Wind, Region, Climate, Lightning, Fire, Ground, Grains, Lava, Drift, DustStorm, Smoke, Timber, Wood,
     };
     pub use ab_plants::{Life, Meadow, Seasons, Species, Sward, Sway, Tree, TreeSeason, GrassFire, TreeFire};
     pub use ab_platform::{AppConfig, AppContext, Game};
