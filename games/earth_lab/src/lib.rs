@@ -752,7 +752,9 @@ impl Game for EarthLabGame {
             }
             if sum > 0.0 {
                 let at = at / sum;
-                rig.fire = [at.x, at.y, at.z, (sum * g.cell * g.cell * 0.35).min(3.0)];
+                // A wide sheet of lava, not flames: steady, and with very soft shadows.
+                rig.fire = [at.x, at.y + 0.3, at.z, (sum * g.cell * g.cell * 0.35).min(3.0)];
+                rig.fire_size = 0.9;
             }
         }
         let extent = [5.2, 1.5, 22.0, 22.0, 7.8, 9.0][self.scene];

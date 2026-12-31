@@ -487,9 +487,11 @@ impl Game for FireLabGame {
         let eye = ctx.camera.eye;
         let ahead = ctx.camera.target - eye;
         let look = ahead.normalize_or(Vec3::NEG_Z);
-        let sun = Vec3::new(-0.45, 0.42, 0.65).normalize();
+        // The whirl stands at dusk, so that one sees what its own light does.
+        let dusk = self.scene == WHIRL;
+        let sun = if dusk { Vec3::new(-0.70, 0.050, -0.65) } else { Vec3::new(-0.45, 0.42, 0.65) }.normalize();
         let grey = if self.raining { 0.7 } else { 0.0 };
-        let air = Atmosphere { sun, haze: 2.0e-5 + 6e-5 * grey, intensity: 4.4 * (1.0 - 0.45 * grey) };
+        let air = Atmosphere { sun, haze: 2.0e-5 + 6e-5 * grey, intensity: if dusk { 0.6 } else { 4.4 } * (1.0 - 0.45 * grey) };
         let grass_look = GrassLook::default();
         let far = grass_look.from_afar(&self.sward);
         let mut settings = sky_settings(air, 0.0, self.time);
@@ -498,14 +500,14 @@ impl Game for FireLabGame {
         ctx.set_sky(Some(settings));
 
         let tongues = self.tongues();
-        let shimmer = 0.88 + 0.12 * ((self.time * 11.0).sin() * 0.6 + (self.time * 17.3).sin() * 0.4);
         // One light for all that burns, at the strongest part of it.
-        let mut light = [0.0; 4];
+        let mut light = (Vec3::ZERO, 0.0, 0.3);
         if let Some(p) = self.wind.fires.plumes.iter().max_by(|a, b| a.power.total_cmp(&b.power)) {
-            light = [p.at.x as f32, p.at.y as f32 + 0.6 * p.long + 0.5, p.at.z as f32, (p.power * 5.0e-6).clamp(0.5, 45.0) * shimmer];
+            let tall = self.wind.fires.whirls.iter().filter(|w| w.at.distance(p.at) < 4.0).map(|w| w.tall).fold(p.long, f32::max);
+            light = (p.at.as_vec3() + Vec3::Y * (0.4 * tall + 0.5), (p.power * if self.scene == WHIRL { 2.2e-5 } else { 5.0e-6 }).clamp(0.5, 60.0), (0.5 * p.wide).clamp(0.3, 2.0));
         }
         let extent = [48.0, 34.0, 12.0][self.scene];
-        ctx.set_human_light_rig(HumanLightRig { shadow_focus: self.focus, shadow_extent: extent, fire: light, ..air.light_rig(far) });
+        ctx.set_human_light_rig(HumanLightRig { shadow_focus: self.focus, shadow_extent: extent, ..air.light_rig(far) }.with_flames(light.0, light.1, light.2, self.time));
         if !self.smoke.puffs.is_empty() {
             ctx.set_ground_light(Some(smoke_shadow(&self.smoke, sun, self.focus, 150.0, if FINE { 64 } else { 32 })));
         }

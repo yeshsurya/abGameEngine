@@ -3,13 +3,14 @@
 //!
 //! 100% compatible with WebGL2, OpenGL ES 3.0, WebGPU, Vulkan, and DX12:
 //! - Uniform-buffer-only 64-bone skinning palette (4,224 bytes <= 16 KB WebGL2 uniform block limit)
-//! - Hardware PCF soft shadow pass (`Depth32Float` + `sampler_comparison`)
+//! - Layers of soft shadows of the sun, and shadows of a fire (`Depth32Float` + `sampler_comparison`); see `shadows.rs`
 //! - Procedural Pre-Integrated Skin SSS LUT, seamless pore normal map, and radial iris eyeball texture
 
 use ab_math::{Camera3D, Mat4, Vec3};
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
+use crate::shadows::{fire_reach, fire_views, sees, sun_layers, Contacts, SunLayer, FINE, FIRE_SIDES, FIRE_SPOTS, LAYERS, NEAR, SUN_SPOTS};
 use crate::ibl::{
     generate_iris_eye_texture, generate_pore_detail_normal, generate_skin_sss_lut,
     ProceduralTexture2D,
@@ -18,7 +19,6 @@ use crate::ibl::{
 /// Maximum number of skinning bones per skinned mesh draw call (fits WebGL2 16 KB UBO limit).
 pub const MAX_BONES: usize = 64;
 
-const SHADOW_MAP_SIZE: u32 = 2048;
 const SHADOW_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const SSS_LUT_SIZE: u32 = 128;
 const PORE_TEX_SIZE: u32 = 256;
@@ -324,14 +324,21 @@ pub struct HumanLightRig {
     pub exposure: f32,
     /// World-space point the key light's shadow map is centered on.
     pub shadow_focus: Vec3,
-    /// Half size of the square region covered by the shadow map. Smaller is sharper.
+    /// Half size of the middle region with shadows. Smaller is sharper. In large scenes a finer map covers what the eye looks
+    /// at, and a coarser one five times as much around.
     pub shadow_extent: f32,
     /// Light lost to fog per meter, for solid meshes and skin; 0 for clear air. Give the sky the same
     /// with `SkySettings::fog`. Water and hair strands do not fade.
     pub fog: f32,
     /// Place of a fire that lights things around it, and how strongly: 1 lights a white wall one meter away about
-    /// a third as brightly as the sun does. 0 for none. It casts no shadows.
+    /// a third as brightly as the sun does. 0 for none.
     pub fire: [f32; 4],
+    /// Radius of its flames, m. Larger ones make softer shadows; 0 for a light without shadows.
+    pub fire_size: f32,
+    /// Half the angle that the key light fills, as a slope: 0.0047 for the sun, more for a lamp close by.
+    pub key_spread: f32,
+    /// How far apart things still shade each other from the sky, m; 0 for not at all.
+    pub contact: f32,
 }
 
 const DEFAULT_SHADOW_FOCUS: Vec3 = Vec3::new(0.0, 0.95, 0.0);
@@ -363,6 +370,9 @@ impl HumanLightRig {
             shadow_extent: DEFAULT_SHADOW_EXTENT,
             fog: 0.0,
             fire: [0.0; 4],
+            fire_size: 0.25,
+            key_spread: 0.014,
+            contact: 0.30,
         }
     }
 
@@ -385,6 +395,9 @@ impl HumanLightRig {
             shadow_extent: DEFAULT_SHADOW_EXTENT,
             fog: 0.0,
             fire: [0.0; 4],
+            fire_size: 0.25,
+            key_spread: 0.014,
+            contact: 0.30,
         }
     }
 
@@ -407,32 +420,23 @@ impl HumanLightRig {
             shadow_extent: DEFAULT_SHADOW_EXTENT,
             fog: 0.0,
             fire: [0.0; 4],
+            fire_size: 0.25,
+            key_spread: 0.014,
+            contact: 0.30,
         }
     }
 
-    /// Computes the orthographic view-projection matrix for the key light's shadow map.
-    pub fn light_view_projection(&self) -> Mat4 {
-        let dir = self.key_dir.normalize_or_zero();
-        let dir = if dir.length_squared() < 1e-6 {
-            Vec3::new(-0.45, -0.52, -0.72).normalize()
-        } else {
-            dir
-        };
-
-        let focus = self.shadow_focus;
-        let e = self.shadow_extent.max(0.05);
-        // Deep enough for tall things in wide scenes.
-        let back = (1.5 * e).max(8.0);
-        let light_pos = focus - dir * back;
-        let up = if dir.y.abs() > 0.98 {
-            Vec3::Z
-        } else {
-            Vec3::Y
-        };
-
-        let view = Mat4::look_at_rh(light_pos, focus, up);
-        let proj = Mat4::orthographic_rh(-e, e, -e, e, 0.5, 2.0 * back + 2.0);
-        proj * view
+    /// Lets a fire of a strength and radius, m, flicker and wander as flames do. `time` in s.
+    pub fn with_flames(mut self, at: Vec3, strength: f32, size: f32, time: f32) -> Self {
+        // Large flames move more slowly: puffs leave a fire about 1.5 / sqrt(width) times a second.
+        let beat = std::f32::consts::TAU * 1.5 / (2.0 * size).max(0.05).sqrt();
+        let wave = |a: f32, b: f32| (time * beat * a + b).sin();
+        let away = Vec3::new(wave(0.61, 0.0) + 0.6 * wave(1.27, 1.0), 0.8 * wave(1.0, 2.0), wave(0.53, 4.0) + 0.6 * wave(1.41, 3.0)) * 0.28 * size;
+        let at = at + away;
+        let shimmer = 0.90 + 0.07 * wave(1.0, 0.5) + 0.05 * wave(2.3, 0.0);
+        self.fire = [at.x, at.y, at.z, strength * shimmer];
+        self.fire_size = size;
+        self
     }
 }
 
@@ -458,7 +462,7 @@ pub struct HumanDrawCall {
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 struct SceneUniform {
     view_proj: [[f32; 4]; 4],
-    light_vp: [[f32; 4]; 4],
+    light_vp: [[[f32; 4]; 4]; LAYERS],
     camera_pos: [f32; 4],
     key_dir: [f32; 4],
     key_color: [f32; 4],
@@ -470,6 +474,30 @@ struct SceneUniform {
     ambient_ground: [f32; 4],
     cloud_shadow: [f32; 4],
     fire: [f32; 4],
+    smoke_shadow: [f32; 4],
+    shadow_half: [f32; 4],
+    shadow_range: [f32; 4],
+    shadow_more: [f32; 4],
+    fire_vp: [[[f32; 4]; 4]; FIRE_SIDES],
+    fire_more: [f32; 4],
+    screen: [f32; 4],
+}
+
+/// For drawing depth from a light or from the eye.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+struct LightUniform {
+    view_proj: [[f32; 4]; 4],
+    more: [f32; 4],
+}
+
+/// One map of depth to draw.
+struct DepthPass {
+    view: Option<wgpu::TextureView>,
+    buffer: wgpu::Buffer,
+    group: wgpu::BindGroup,
+    /// `None` when it is not needed in this frame.
+    view_proj: Option<Mat4>,
 }
 
 #[repr(C)]
@@ -525,6 +553,13 @@ struct GpuHumanMesh {
     index_buffer: wgpu::Buffer,
     num_vertices: usize,
     num_indices: u32,
+    /// Ball around it: middle and radius.
+    ball: (Vec3, f32),
+}
+
+fn ball_around(vertices: &[SkinnedVertex]) -> (Vec3, f32) {
+    let (low, high) = vertices.iter().map(|v| Vec3::from(v.position)).fold((Vec3::MAX, Vec3::MIN), |(a, b), p| (a.min(p), b.max(p)));
+    if vertices.is_empty() { (Vec3::ZERO, 0.0) } else { ((low + high) / 2.0, low.distance(high) / 2.0) }
 }
 
 struct ObjectUniformSlot {
@@ -542,6 +577,9 @@ pub struct HumanPbrPipeline {
     solid_pipeline: wgpu::RenderPipeline,
     water_pipeline: wgpu::RenderPipeline,
     leaf_shadow_pipeline: wgpu::RenderPipeline,
+    grass_shadow_pipeline: wgpu::RenderPipeline,
+    seen_pipeline: wgpu::RenderPipeline,
+    seen_leaf_pipeline: wgpu::RenderPipeline,
     ground_pipeline: wgpu::RenderPipeline,
     lava_pipeline: wgpu::RenderPipeline,
     wood_pipeline: wgpu::RenderPipeline,
@@ -550,16 +588,16 @@ pub struct HumanPbrPipeline {
     leaf_pipeline: wgpu::RenderPipeline,
     matte_pipeline: wgpu::RenderPipeline,
 
-    _shadow_texture: wgpu::Texture,
-    shadow_view: wgpu::TextureView,
-    shadow_light_vp_buffer: wgpu::Buffer,
-    shadow_light_bind_group: wgpu::BindGroup,
+    /// Layers of the sun, sides of the fire, and what the eye sees.
+    depth_passes: Vec<DepthPass>,
+    contacts: Contacts,
 
     scene_uniform_buffer: wgpu::Buffer,
     scene_bind_group: wgpu::BindGroup,
     scene_parts: SceneParts,
-    /// Texture, and corner and inverse size in meters; zero without clouds.
+    /// Texture, and corner and inverse size in meters; zero without clouds. Then the same for smoke.
     cloud_shadow: (wgpu::Texture, [f32; 4]),
+    smoke_shadow: (wgpu::Texture, [f32; 4]),
 
     _sss_lut_texture: wgpu::Texture,
     _pore_normal_texture: wgpu::Texture,
@@ -575,6 +613,8 @@ pub struct HumanPbrPipeline {
 struct SceneParts {
     layout: wgpu::BindGroupLayout,
     shadow_view: wgpu::TextureView,
+    fire_view: wgpu::TextureView,
+    contact_view: wgpu::TextureView,
     shadow_sampler: wgpu::Sampler,
     sss_lut_view: wgpu::TextureView,
     pore_normal_view: wgpu::TextureView,
@@ -583,7 +623,7 @@ struct SceneParts {
 }
 
 impl SceneParts {
-    fn group(&self, device: &wgpu::Device, uniform: &wgpu::Buffer, clouds: &wgpu::Texture) -> wgpu::BindGroup {
+    fn group(&self, device: &wgpu::Device, uniform: &wgpu::Buffer, clouds: &wgpu::Texture, smoke: &wgpu::Texture) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("human_scene_bg"),
             layout: &self.layout,
@@ -619,6 +659,26 @@ impl SceneParts {
                 wgpu::BindGroupEntry {
                     binding: 7,
                     resource: wgpu::BindingResource::TextureView(&clouds.create_view(&wgpu::TextureViewDescriptor::default())),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::TextureView(&smoke.create_view(&wgpu::TextureViewDescriptor::default())),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: wgpu::BindingResource::TextureView(&self.shadow_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 10,
+                    resource: wgpu::BindingResource::TextureView(&self.fire_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 11,
+                    resource: wgpu::BindingResource::TextureView(&self.fire_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 12,
+                    resource: wgpu::BindingResource::TextureView(&self.contact_view),
                 },
             ],
         })
@@ -666,27 +726,37 @@ pub struct GroundLight {
 }
 
 impl HumanPbrPipeline {
-    /// Sets where clouds dim the key light: share of light by x and z, the size of that grid, and
+    /// Sets where clouds and smoke dim the key light: share of light by x and z, the size of that grid, and
     /// its corner and the inverse of its extent in meters. `None` for a clear sky.
+    #[allow(clippy::type_complexity)]
     pub fn set_cloud_shadow(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        shadow: Option<([u32; 2], Vec<u8>, [f32; 4])>,
+        clouds: Option<([u32; 2], Vec<u8>, [f32; 4])>,
+        smoke: Option<([u32; 2], Vec<u8>, [f32; 4])>,
     ) {
-        let Some((size, light, place)) = shadow else {
-            self.cloud_shadow.1 = [0.0; 4];
-            return;
-        };
-        let texture = &self.cloud_shadow.0;
-        if [texture.width(), texture.height()] == size {
-            write_cloud_shadow(queue, texture, &light);
-        } else {
-            let texture = shadow_texture_for_clouds(device, queue, size, &light);
-            self.scene_bind_group = self.scene_parts.group(device, &self.scene_uniform_buffer, &texture);
-            self.cloud_shadow.0 = texture;
+        let mut fresh = false;
+        for (map, new) in [(&mut self.cloud_shadow, clouds), (&mut self.smoke_shadow, smoke)] {
+            let Some((size, light, place)) = new else {
+                map.1 = [0.0; 4];
+                continue;
+            };
+            if [map.0.width(), map.0.height()] == size {
+                write_cloud_shadow(queue, &map.0, &light);
+            } else {
+                map.0 = shadow_texture_for_clouds(device, queue, size, &light);
+                fresh = true;
+            }
+            map.1 = place;
         }
-        self.cloud_shadow.1 = place;
+        if fresh {
+            self.renew_scene_group(device);
+        }
+    }
+
+    fn renew_scene_group(&mut self, device: &wgpu::Device) {
+        self.scene_bind_group = self.scene_parts.group(device, &self.scene_uniform_buffer, &self.cloud_shadow.0, &self.smoke_shadow.0);
     }
 
     /// Creates the shadow map, procedural skin/pore/iris textures, bind groups, and both render pipelines.
@@ -697,22 +767,26 @@ impl HumanPbrPipeline {
         depth_format: wgpu::TextureFormat,
         sample_count: u32,
     ) -> Self {
-        // 1. Shadow depth texture (2048x2048 Depth32Float, WebGL2 downlevel compliant).
-        let shadow_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("human_shadow_map"),
-            size: wgpu::Extent3d {
-                width: SHADOW_MAP_SIZE,
-                height: SHADOW_MAP_SIZE,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: SHADOW_DEPTH_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let shadow_view = shadow_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        // 1. Maps of depth from the sun and from a fire.
+        let depth_map = |label, spots: u32, layers: usize| {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: spots, height: spots, depth_or_array_layers: layers as u32 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: SHADOW_DEPTH_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let all = texture.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
+            let each: Vec<wgpu::TextureView> = (0..layers as u32)
+                .map(|i| texture.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2), base_array_layer: i, array_layer_count: Some(1), ..Default::default() }))
+                .collect();
+            (all, each)
+        };
+        let (shadow_view, sun_views) = depth_map("human_shadow_map", SUN_SPOTS, LAYERS);
+        let (fire_view, fire_sides) = depth_map("fire_shadow_map", FIRE_SPOTS, FIRE_SIDES);
 
         let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("human_shadow_comparison_sampler"),
@@ -771,16 +845,6 @@ impl HumanPbrPipeline {
         });
 
         // 3. Uniform buffers & Bind Group Layouts.
-        let default_light_vp = HumanLightRig::studio_portrait()
-            .light_view_projection()
-            .to_cols_array_2d();
-        let shadow_light_vp_buffer =
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("human_shadow_light_vp_buffer"),
-                contents: bytemuck::bytes_of(&default_light_vp),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            });
-
         let shadow_light_bgl =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("human_shadow_light_bgl"),
@@ -796,14 +860,27 @@ impl HumanPbrPipeline {
                 }],
             });
 
-        let shadow_light_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("human_shadow_light_bg"),
-            layout: &shadow_light_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: shadow_light_vp_buffer.as_entire_binding(),
-            }],
-        });
+        // The last one is for what the eye sees; its map depends on the size of the screen.
+        let depth_passes = sun_views
+            .into_iter()
+            .chain(fire_sides)
+            .map(Some)
+            .chain([None])
+            .map(|view| {
+                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("depth_pass_buffer"),
+                    size: std::mem::size_of::<LightUniform>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("depth_pass_bg"),
+                    layout: &shadow_light_bgl,
+                    entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
+                });
+                DepthPass { view, buffer, group, view_proj: None }
+            })
+            .collect();
 
         let initial_scene = SceneUniform::zeroed();
         let scene_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -830,7 +907,7 @@ impl HumanPbrPipeline {
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
                         multisampled: false,
                     },
                     count: None,
@@ -887,20 +964,72 @@ impl HumanPbrPipeline {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 9,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 10,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 11,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 12,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
-        let cloud_shadow = shadow_texture_for_clouds(device, queue, [1, 1], &[255]);
+        let [cloud_shadow, smoke_shadow, no_contact] = [0; 3].map(|_| shadow_texture_for_clouds(device, queue, [1, 1], &[255]));
         let scene_parts = SceneParts {
             layout: scene_bgl.clone(),
-            shadow_view: shadow_view.clone(),
+            shadow_view,
+            fire_view,
+            contact_view: no_contact.create_view(&wgpu::TextureViewDescriptor::default()),
             shadow_sampler: shadow_sampler.clone(),
             sss_lut_view: sss_lut_view.clone(),
             pore_normal_view: pore_normal_view.clone(),
             eye_iris_view: eye_iris_view.clone(),
             linear_sampler: linear_sampler.clone(),
         };
-        let scene_bind_group = scene_parts.group(device, &scene_uniform_buffer, &cloud_shadow);
+        let scene_bind_group = scene_parts.group(device, &scene_uniform_buffer, &cloud_shadow, &smoke_shadow);
 
         let object_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -930,7 +1059,7 @@ impl HumanPbrPipeline {
                 push_constant_ranges: &[],
             });
 
-        let make_shadow_pipeline = |label, entry_point, cull_mode| {
+        let make_shadow_pipeline = |label, entry_point, cull_mode, bias: i32| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
             layout: Some(&shadow_pipeline_layout),
@@ -956,8 +1085,8 @@ impl HumanPbrPipeline {
                 depth_compare: wgpu::CompareFunction::LessEqual,
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState {
-                    constant: 2,
-                    slope_scale: 2.0,
+                    constant: bias,
+                    slope_scale: bias as f32,
                     clamp: 0.0,
                 },
             }),
@@ -967,12 +1096,16 @@ impl HumanPbrPipeline {
         })
         };
         let shadow_pipeline =
-            make_shadow_pipeline("human_shadow_pipeline", "vs_shadow", Some(wgpu::Face::Back));
+            make_shadow_pipeline("human_shadow_pipeline", "vs_shadow", Some(wgpu::Face::Back), 2);
         // Strand ribbons have no meaningful back side.
         let hair_shadow_pipeline =
-            make_shadow_pipeline("hair_shadow_pipeline", "vs_shadow_hair", None);
+            make_shadow_pipeline("hair_shadow_pipeline", "vs_shadow_hair", None, 2);
 
-        let leaf_shadow_pipeline = make_shadow_pipeline("leaf_shadow_pipeline", "vs_shadow_leaf", None);
+        let leaf_shadow_pipeline = make_shadow_pipeline("leaf_shadow_pipeline", "vs_shadow_leaf", None, 2);
+        let grass_shadow_pipeline = make_shadow_pipeline("grass_shadow_pipeline", "vs_shadow_grass", None, 1);
+        // Depth as the eye sees it.
+        let seen_pipeline = make_shadow_pipeline("seen_pipeline", "vs_shadow", Some(wgpu::Face::Back), 0);
+        let seen_leaf_pipeline = make_shadow_pipeline("seen_leaf_pipeline", "vs_shadow_leaf", None, 0);
 
         let scene_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("human_pbr_shader"),
@@ -986,7 +1119,8 @@ impl HumanPbrPipeline {
                     include_str!("shaders/fire.wgsl"),
                     "\n",
                     include_str!("shaders/mud.wgsl"),
-                    include_str!("shaders/lava.wgsl")
+                    include_str!("shaders/lava.wgsl"),
+                    include_str!("shaders/shadows.wgsl")
                 )
                 .into(),
             ),
@@ -1117,6 +1251,9 @@ impl HumanPbrPipeline {
             lava_pipeline,
             fire_pipeline,
             leaf_shadow_pipeline,
+            grass_shadow_pipeline,
+            seen_pipeline,
+            seen_leaf_pipeline,
             grass_pipeline,
             leaf_pipeline,
             matte_pipeline,
@@ -1127,14 +1264,13 @@ impl HumanPbrPipeline {
             overlay_pipeline,
             solid_pipeline,
             water_pipeline,
-            _shadow_texture: shadow_texture,
-            shadow_view,
-            shadow_light_vp_buffer,
-            shadow_light_bind_group,
+            depth_passes,
+            contacts: Contacts::new(device),
             scene_uniform_buffer,
             scene_bind_group,
             scene_parts,
             cloud_shadow: (cloud_shadow, [0.0; 4]),
+            smoke_shadow: (smoke_shadow, [0.0; 4]),
             _sss_lut_texture: sss_lut_texture,
             _pore_normal_texture: pore_normal_texture,
             _eye_iris_texture: eye_iris_texture,
@@ -1163,6 +1299,7 @@ impl HumanPbrPipeline {
             index_buffer,
             num_vertices: data.vertices.len(),
             num_indices: data.indices.len() as u32,
+            ball: ball_around(&data.vertices),
         });
         id
     }
@@ -1175,6 +1312,7 @@ impl HumanPbrPipeline {
         };
         mesh.num_vertices = data.vertices.len();
         mesh.num_indices = data.indices.len() as u32;
+        mesh.ball = ball_around(&data.vertices);
         let fill = |buffer: &mut wgpu::Buffer, bytes: &[u8], usage: wgpu::BufferUsages| {
             if bytes.len() as u64 > buffer.size() {
                 // Room to grow, so that this stays rare.
@@ -1200,7 +1338,7 @@ impl HumanPbrPipeline {
         mesh_id: usize,
         vertices: &[SkinnedVertex],
     ) {
-        let Some(mesh) = self.meshes.get(mesh_id) else {
+        let Some(mesh) = self.meshes.get_mut(mesh_id) else {
             log::warn!("HumanPbrPipeline::update_mesh_vertices: invalid mesh_id {mesh_id}");
             return;
         };
@@ -1208,6 +1346,7 @@ impl HumanPbrPipeline {
             return;
         }
         let count = vertices.len().min(mesh.num_vertices);
+        mesh.ball = ball_around(vertices);
         queue.write_buffer(
             &mesh.vertex_buffer,
             0,
@@ -1228,13 +1367,33 @@ impl HumanPbrPipeline {
         draws: &[HumanDrawCall],
         viewport_height: u32,
     ) {
-        let light_vp = light_rig.light_view_projection();
-        let light_vp_cols = light_vp.to_cols_array_2d();
-        queue.write_buffer(
-            &self.shadow_light_vp_buffer,
-            0,
-            bytemuck::bytes_of(&light_vp_cols),
-        );
+        let layers = sun_layers(light_rig, camera);
+        let at = Vec3::new(light_rig.fire[0], light_rig.fire[1], light_rig.fire[2]);
+        let burns = light_rig.fire[3] > 0.0 && light_rig.fire_size > 0.0;
+        let (near, far) = fire_reach(light_rig);
+        let sides = fire_views(at, near, far);
+        let touches = FINE && light_rig.contact > 0.0;
+        let screen = [(viewport_height as f32 * camera.aspect).round().max(1.0) as u32, viewport_height.max(1)];
+        if touches {
+            if let Some(map) = self.contacts.prepare(device, queue, camera, screen, light_rig.contact) {
+                self.scene_parts.contact_view = map;
+                self.renew_scene_group(device);
+            }
+        }
+        let views = layers
+            .iter()
+            .map(|l| (l.half > 0.0).then_some((l.view_proj, 2.0 * l.half / SUN_SPOTS as f32)))
+            .chain(sides.iter().map(|v| burns.then_some((*v, 0.0))))
+            .chain([touches.then_some((camera.view_projection_matrix(), 0.0))]);
+        for (pass, view) in self.depth_passes.iter_mut().zip(views) {
+            pass.view_proj = view.map(|v| v.0);
+            if let Some((view_proj, spot)) = view {
+                queue.write_buffer(&pass.buffer, 0, bytemuck::bytes_of(&LightUniform { view_proj: view_proj.to_cols_array_2d(), more: [spot, 0.0, 0.0, 0.0] }));
+            }
+        }
+        let of = |f: fn(&SunLayer) -> f32| [f(&layers[0]), f(&layers[1]), f(&layers[2]), 0.0];
+        let grass = layers[NEAR].half > 0.0 && draws.iter().any(|d| d.material.shader_mode == ShaderMode::Grass);
+        let on = |b: bool| if b { 1.0 } else { 0.0 };
 
         let key_dir = light_rig.key_dir.normalize_or_zero();
         let fill_dir = light_rig.fill_dir.normalize_or_zero();
@@ -1247,7 +1406,7 @@ impl HumanPbrPipeline {
 
         let scene_uniform = SceneUniform {
             view_proj: camera.view_projection_matrix().to_cols_array_2d(),
-            light_vp: light_vp_cols,
+            light_vp: layers.map(|l| l.view_proj.to_cols_array_2d()),
             camera_pos: [camera.eye.x, camera.eye.y, camera.eye.z, 1.0],
             key_dir: [key_dir.x, key_dir.y, key_dir.z, 0.0],
             key_color: [
@@ -1284,6 +1443,13 @@ impl HumanPbrPipeline {
             ],
             cloud_shadow: self.cloud_shadow.1,
             fire: light_rig.fire,
+            smoke_shadow: self.smoke_shadow.1,
+            shadow_half: of(|l| l.half),
+            shadow_range: of(|l| l.range),
+            shadow_more: [on(FINE), light_rig.key_spread, on(grass), 0.0],
+            fire_vp: sides.map(|v| v.to_cols_array_2d()),
+            fire_more: [light_rig.fire_size, near, far, on(burns)],
+            screen: [on(touches), 0.0, 1.0 / screen[0] as f32, 1.0 / screen[1] as f32],
         };
         queue.write_buffer(
             &self.scene_uniform_buffer,
@@ -1294,55 +1460,73 @@ impl HumanPbrPipeline {
         self.ensure_and_write_object_slots(device, queue, draws);
     }
 
-    /// Records the depth-only shadow pass into `encoder` using uniforms prepared by [`Self::prepare`].
+    /// Draws the maps of shadows and of what touches into `encoder` using uniforms prepared by [`Self::prepare`].
     pub fn record_shadow_pass(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         draws: &[HumanDrawCall],
     ) {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("human_shadow_pass"),
-            color_attachments: &[],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &self.shadow_view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
-                    store: wgpu::StoreOp::Store,
+        for (k, depth) in self.depth_passes.iter().enumerate() {
+            let Some(view_proj) = &depth.view_proj else { continue };
+            let eye = k == LAYERS + FIRE_SIDES;
+            let Some(view) = (if eye { self.contacts.depth() } else { depth.view.as_ref() }) else { continue };
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("depth_pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
                 }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-        });
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_bind_group(0, &depth.group, &[]);
 
-        pass.set_bind_group(0, &self.shadow_light_bind_group, &[]);
-
-        for (slot_idx, draw) in draws.iter().enumerate() {
-            let Some(mesh) = self.meshes.get(draw.mesh_id) else {
-                continue;
-            };
-            let Some(slot) = self.object_slots.get(slot_idx) else {
-                continue;
-            };
-            if mesh.num_indices == 0 {
-                continue;
+            for (slot, draw) in self.object_slots.iter().zip(draws) {
+                let Some(mesh) = self.meshes.get(draw.mesh_id) else {
+                    continue;
+                };
+                if mesh.num_indices == 0 {
+                    continue;
+                }
+                let mode = draw.material.shader_mode;
+                // Strands are stored in random order, so half of them is an even subset. They are
+                // drawn at double width, which keeps the volume's density for half the cost.
+                let (pipeline, num_indices) = match mode {
+                    ShaderMode::DebugOverlay | ShaderMode::Water | ShaderMode::Fire => continue,
+                    ShaderMode::Grass if k == NEAR => (&self.grass_shadow_pipeline, mesh.num_indices),
+                    ShaderMode::Grass => continue,
+                    ShaderMode::DebugSolid | ShaderMode::HairStrands if eye => continue,
+                    ShaderMode::Leaves if eye => (&self.seen_leaf_pipeline, mesh.num_indices),
+                    ShaderMode::Leaves => (&self.leaf_shadow_pipeline, mesh.num_indices),
+                    ShaderMode::HairStrands => (
+                        &self.hair_shadow_pipeline,
+                        (mesh.num_indices / 2).next_multiple_of(6),
+                    ),
+                    _ if eye => (&self.seen_pipeline, mesh.num_indices),
+                    _ => (&self.shadow_pipeline, mesh.num_indices),
+                };
+                // Bones may move a mesh anywhere; blades of grass only bend.
+                if draw.bone_matrices.is_empty() || mode == ShaderMode::Grass {
+                    let m = draw.model;
+                    let grows = m.x_axis.length().max(m.y_axis.length()).max(m.z_axis.length());
+                    if !sees(view_proj, m.transform_point3(mesh.ball.0), mesh.ball.1 * grows + 0.05) {
+                        continue;
+                    }
+                }
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(1, &slot.bind_group, &[]);
+                pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..num_indices, 0, 0..1);
             }
-            // Strands are stored in random order, so half of them is an even subset. They are
-            // drawn at double width, which keeps the volume's density for half the cost.
-            let (pipeline, num_indices) = match draw.material.shader_mode {
-                ShaderMode::DebugOverlay | ShaderMode::Water | ShaderMode::Grass | ShaderMode::Fire => continue,
-                ShaderMode::Leaves => (&self.leaf_shadow_pipeline, mesh.num_indices),
-                ShaderMode::HairStrands => (
-                    &self.hair_shadow_pipeline,
-                    (mesh.num_indices / 2).next_multiple_of(6),
-                ),
-                _ => (&self.shadow_pipeline, mesh.num_indices),
-            };
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(1, &slot.bind_group, &[]);
-            pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
-            pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..num_indices, 0, 0..1);
+        }
+        if self.depth_passes.last().is_some_and(|p| p.view_proj.is_some()) {
+            self.contacts.record(encoder);
         }
     }
 
@@ -1383,25 +1567,6 @@ impl HumanPbrPipeline {
             pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..mesh.num_indices, 0, 0..1);
         }
-    }
-
-    /// Convenience method: uploads light/object uniforms and executes the depth-only shadow pass.
-    pub fn render_shadows(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        light_rig: &HumanLightRig,
-        draws: &[HumanDrawCall],
-    ) {
-        let light_vp_cols = light_rig.light_view_projection().to_cols_array_2d();
-        queue.write_buffer(
-            &self.shadow_light_vp_buffer,
-            0,
-            bytemuck::bytes_of(&light_vp_cols),
-        );
-        self.ensure_and_write_object_slots(device, queue, draws);
-        self.record_shadow_pass(encoder, draws);
     }
 
     /// Convenience method: uploads scene/object uniforms and records the main PBR pass.
@@ -1486,7 +1651,7 @@ mod tests {
     #[test]
     fn uniform_and_vertex_layouts_match_wgsl_alignment() {
         assert_eq!(std::mem::size_of::<SkinnedVertex>(), 80);
-        assert_eq!(std::mem::size_of::<SceneUniform>(), 304);
+        assert_eq!(std::mem::size_of::<SceneUniform>(), 304 + 2 * 64 + 6 * 64 + 6 * 16);
         assert_eq!(std::mem::size_of::<ObjectUniform>(), 128 + MAX_BONES * 64);
         assert!(std::mem::size_of::<ObjectUniform>() <= 16_384);
     }
@@ -1506,7 +1671,7 @@ mod tests {
             HumanLightRig::golden_hour(),
             HumanLightRig::cool_scifi(),
         ] {
-            let vp = rig.light_view_projection();
+            let vp = sun_layers(&rig, &Camera3D::default())[1].view_proj;
             assert!(vp.is_finite());
         }
     }

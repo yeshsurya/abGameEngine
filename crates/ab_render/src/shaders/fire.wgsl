@@ -5,6 +5,7 @@
 // on the face, m.
 @fragment
 fn fs_wood(in: VertexOutput) -> @location(0) vec4<f32> {
+    pixel = in.clip_position.xy;
     let l = normalize(-scene.key_dir.xyz);
     let v = normalize(scene.camera_pos.xyz - in.world_pos);
     let n = normalize(in.world_normal);
@@ -37,9 +38,9 @@ fn fs_wood(in: VertexOutput) -> @location(0) vec4<f32> {
     let ash = smoothstep(0.55, 0.9, patches(in.uv * 60.0 + 3.0)) * burnt * 0.20 * smoothstep(0.75, 1.0, char_share);
     color = mix(color, vec3<f32>(0.018, 0.017, 0.016) * (1.0 - 0.6 * crack) + ash, burnt);
 
-    let sun = scene.key_color.rgb * scene.key_color.w * sun_past_shadows(in.shadow_coord, in.world_pos, 0.0016);
+    let sun = scene.key_color.rgb * scene.key_color.w * sun_past_shadows(n, in.world_pos);
     let sky = mix(scene.ambient_ground.rgb, scene.ambient_sky.rgb, n.y * 0.5 + 0.5);
-    var lit = color * (sun * max(dot(n, l), 0.0) / PI + sky * obj.extra_params.x + fire_light(in.world_pos, n));
+    var lit = color * (sun * max(dot(n, l), 0.0) / PI + sky * obj.extra_params.x * contact() + fire_light(in.world_pos, n));
     let rough = mix(obj.pbr_params.x, 0.22, wet * 0.8);
     lit += min(cook_torrance_spec(n, v, l, rough, vec3<f32>(0.04)), vec3<f32>(2.0)) * sun * max(dot(n, l), 0.0);
     lit += scene.ambient_sky.rgb * fresnel_schlick(max(dot(n, v), 0.0), vec3<f32>(0.04)) * (0.10 + 0.5 * wet);
@@ -116,7 +117,7 @@ fn fs_fire(in: FireOutput) -> @location(0) vec4<f32> {
         let phase = 0.55 + 1.9 * pow(max(ahead, 0.0), 6.0);
         let day = (scene.ambient_sky.rgb + scene.ambient_ground.rgb) * 0.5 * (0.45 + 0.55 * in.smoke.w)
             + scene.key_color.rgb * scene.key_color.w * phase * 0.50 * in.smoke.w
-            + fire_light(in.world_pos, vec3<f32>(0.0)) * 0.6;
+            + fire_light_open(in.world_pos, vec3<f32>(0.0)) * 0.6;
         let shade = aces_filmic(day * in.smoke.rgb * max(scene.ambient_sky.w, 0.05));
         return vec4<f32>(shade * lost, lost.g);
     }

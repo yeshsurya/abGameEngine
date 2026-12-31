@@ -55,7 +55,7 @@ fn vs_hair(v: SkinnedVertexInput) -> HairVertexOutput {
     out.world_pos = center;
     out.volume_normal = normal;
     out.strand_dir = dir;
-    out.shadow_pos = (scene.light_vp * vec4<f32>(center + normal * 0.002, 1.0)).xyz;
+    out.shadow_pos = (scene.light_vp[1] * vec4<f32>(center + normal * 0.002, 1.0)).xyz;
     out.params = vec4<f32>(fract(v.uv.x), occlusion, v.uv.y, clamp(half_width / drawn, 0.0, 1.0));
     return out;
 }
@@ -132,7 +132,7 @@ fn hair_transmittance(shadow_pos: vec3<f32>, seed: f32) -> f32 {
     let uv = vec2<f32>(shadow_pos.x * 0.5 + 0.5, 0.5 - shadow_pos.y * 0.5);
     let texel = vec2<f32>(1.0) / vec2<f32>(textureDimensions(shadow_map));
     // World distance to light-clip depth.
-    let depth_scale = length(vec3<f32>(scene.light_vp[0].z, scene.light_vp[1].z, scene.light_vp[2].z));
+    let depth_scale = length(vec3<f32>(scene.light_vp[1][0].z, scene.light_vp[1][1].z, scene.light_vp[1][2].z));
 
     var lit = 0.0;
     for (var i = 0; i < 4; i = i + 1) {
@@ -142,7 +142,7 @@ fn hair_transmittance(shadow_pos: vec3<f32>, seed: f32) -> f32 {
         for (var j = 0; j < 3; j = j + 1) {
             let angle = 6.2831853 * (seed + f32(j) / 3.0) + fi * 1.3;
             let offset = vec2<f32>(cos(angle), sin(angle)) * texel * (1.5 + 1.5 * fi);
-            lit += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + offset, depth);
+            lit += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + offset, 1, depth);
         }
     }
     let inside = all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0)) && shadow_pos.z <= 1.0;

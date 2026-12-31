@@ -4,6 +4,7 @@
 
 @fragment
 fn fs_lava(in: GroundOutput) -> @location(0) vec4<f32> {
+    pixel = in.clip_position.xy;
     let to_eye = scene.camera_pos.xyz - in.world_pos;
     let dist = length3(to_eye);
     let v = to_eye / dist;
@@ -36,7 +37,7 @@ fn fs_lava(in: GroundOutput) -> @location(0) vec4<f32> {
     let slope = vec2<f32>(lumps((at + vec2<f32>(e, 0.0)) * 1.7) - fine, lumps((at + vec2<f32>(0.0, e)) * 1.7) - fine) / e;
     let n = normalize(base - vec3<f32>(slope.x, 0.0, slope.y) * 0.05 / (1.0 + dist * 0.1) * (1.0 - crack));
     let rock = vec3<f32>(0.030, 0.028, 0.029) * (0.6 + 0.9 * fine);
-    let shade = sun_past_shadows(in.shadow_coord, in.world_pos, 0.0022);
+    let shade = sun_past_shadows(base, in.world_pos);
     let sun = scene.key_color.rgb * scene.key_color.w * shade;
     let sky = mix(scene.ambient_ground.rgb, scene.ambient_sky.rgb, n.y * 0.5 + 0.5);
     var lit = rock * (sun * max(dot(n, l), 0.0) / PI + sky * 0.9);

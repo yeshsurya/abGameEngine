@@ -4,6 +4,7 @@ pub mod hair;
 pub mod ibl;
 pub mod mesh;
 pub mod pbr_human;
+pub mod shadows;
 pub mod sky;
 
 use std::collections::HashMap;
@@ -671,10 +672,10 @@ impl Renderer {
             let (device, queue, size) = (self.device.clone(), self.queue.clone(), self.size());
             let pipeline = self.sky_pipeline();
             pipeline.prepare(&device, &queue, camera, &sky, size);
-            let shadows = pipeline.shadows(sky.blend.clamp(0.0, 1.0)).or(smoke);
-            self.human_pbr.set_cloud_shadow(&device, &queue, shadows);
+            let shadows = pipeline.shadows(sky.blend.clamp(0.0, 1.0));
+            self.human_pbr.set_cloud_shadow(&device, &queue, shadows, smoke);
         } else {
-            self.human_pbr.set_cloud_shadow(&self.device, &self.queue, smoke);
+            self.human_pbr.set_cloud_shadow(&self.device, &self.queue, None, smoke);
         }
 
         if !human_draws.is_empty() {

@@ -9,9 +9,8 @@ struct GroundOutput {
     @location(2) color: vec4<f32>,
     // Filling of the pores 0..1, layer on top, m, share of soil in it, and how much the surface is worked.
     @location(3) state: vec4<f32>,
-    @location(4) shadow_coord: vec4<f32>,
     // Speed of the flow, m/s.
-    @location(5) flow: vec2<f32>,
+    @location(4) flow: vec2<f32>,
 };
 
 @vertex
@@ -23,7 +22,6 @@ fn vs_ground(v: SkinnedVertexInput) -> GroundOutput {
     out.normal = v.normal;
     out.color = vec4<f32>(v.tangent.xyz, max(v.tangent.w - 1.0, 0.0));
     out.state = v.weights;
-    out.shadow_coord = scene.light_vp * vec4<f32>(world.xyz + v.normal * 0.02, 1.0);
     out.flow = v.uv;
     return out;
 }
@@ -34,6 +32,7 @@ fn lumps(p: vec2<f32>) -> f32 {
 
 @fragment
 fn fs_ground(in: GroundOutput) -> @location(0) vec4<f32> {
+    pixel = in.clip_position.xy;
     let to_eye = scene.camera_pos.xyz - in.world_pos;
     let dist = length3(to_eye);
     let v = to_eye / dist;
@@ -69,10 +68,10 @@ fn fs_ground(in: GroundOutput) -> @location(0) vec4<f32> {
     var soil = in.color.rgb * (0.72 + 0.56 * here);
     soil *= mix(1.0, 0.40, smoothstep(0.25, 0.95, wet));
 
-    let shade = sun_past_shadows(in.shadow_coord, in.world_pos, 0.0022);
+    let shade = sun_past_shadows(base, in.world_pos);
     let sun = scene.key_color.rgb * scene.key_color.w * shade;
     let sky_at = mix(scene.ambient_ground.rgb, scene.ambient_sky.rgb, ground_n.y * 0.5 + 0.5);
-    let day = sun * max(dot(ground_n, l), 0.0) / PI + sky_at * 0.9 + fire_light(in.world_pos, ground_n);
+    let day = sun * max(dot(ground_n, l), 0.0) / PI + sky_at * 0.9 * contact() + fire_light(in.world_pos, ground_n);
     var lit = soil * day;
     // A wet surface shines, in small broken spots.
     let gloss = smoothstep(0.75, 1.0, wet) * (0.35 + 0.65 * smear);

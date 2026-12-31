@@ -143,6 +143,7 @@ impl Atmosphere {
             key_intensity: strength,
             fill_intensity: 0.0,
             rim_intensity: 0.0,
+            key_spread: 0.00465,
             ambient_sky: sky,
             ambient_ground: ground * (sky + sun * self.sun.y.max(0.0) / PI),
             ..HumanLightRig::studio_portrait()

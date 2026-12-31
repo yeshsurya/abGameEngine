@@ -11,8 +11,7 @@ struct PlantOutput {
     @location(2) color: vec3<f32>,
     // Share of the sun and of the sky that gets here past other leaves, and shine.
     @location(3) open: vec3<f32>,
-    @location(4) shadow_coord: vec4<f32>,
-    @location(5) uv: vec2<f32>,
+    @location(4) uv: vec2<f32>,
 };
 
 // Lean toward x and z, how far pressed down, and height, at a point of the patch. The 64 matrices of
@@ -71,7 +70,6 @@ fn vs_grass(v: SkinnedVertexInput) -> PlantOutput {
     // Leaves above take light away by Beer's law; pressed grass lies open.
     let cover = obj.pbr_params.z * (1.0 - up) * (1.0 - s.z * 0.7);
     out.open = vec3<f32>(exp(-0.45 * cover), exp(-0.55 * cover), 1.0);
-    out.shadow_coord = scene.light_vp * vec4<f32>(p, 1.0);
     out.uv = vec2<f32>(0.0, up);
     return out;
 }
@@ -115,25 +113,8 @@ fn vs_leaf(v: SkinnedVertexInput) -> PlantOutput {
     // A thin crown lets more light through.
     let shut = 1.0 - (1.0 - v.uv.x) * grown;
     out.open = vec3<f32>(mix(1.0, shut, 0.35), shut, 1.0);
-    out.shadow_coord = scene.light_vp * vec4<f32>(world.xyz + out.normal * 0.02, 1.0);
     out.uv = v.uv;
     return out;
-}
-
-// Share of the sun that reaches a point past other things.
-fn sun_past_shadows(coord: vec4<f32>, world: vec3<f32>, bias: f32) -> f32 {
-    let p = coord.xyz / max(coord.w, 1e-5);
-    let uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
-    let texel = vec2<f32>(1.2) / vec2<f32>(textureDimensions(shadow_map));
-    let z = clamp(p.z - bias, 0.0, 1.0);
-    var sum = textureSampleCompareLevel(shadow_map, shadow_sampler, uv + texel * vec2<f32>(0.4, 1.0), z);
-    sum += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + texel * vec2<f32>(-1.0, 0.4), z);
-    sum += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + texel * vec2<f32>(-0.4, -1.0), z);
-    sum += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + texel * vec2<f32>(1.0, -0.4), z);
-    // Fades out toward the edge of the map.
-    let edge = max(abs(p.x), abs(p.y));
-    let inside = (1.0 - smoothstep(0.9, 0.99, edge)) * step(0.0, p.z) * step(p.z, 1.0);
-    return mix(1.0, sum * 0.25, inside) * cloud_light(world);
 }
 
 fn finish(lit: vec3<f32>, world: vec3<f32>) -> vec4<f32> {
@@ -145,11 +126,12 @@ fn finish(lit: vec3<f32>, world: vec3<f32>) -> vec4<f32> {
 
 @fragment
 fn fs_leaf(in: PlantOutput) -> @location(0) vec4<f32> {
+    pixel = in.clip_position.xy;
     let v = normalize(scene.camera_pos.xyz - in.world_pos);
     let l = normalize(-scene.key_dir.xyz);
     var n = normalize(in.normal);
     n = n * select(-1.0, 1.0, dot(n, v) >= 0.0);
-    let sun = scene.key_color.rgb * scene.key_color.w * sun_past_shadows(in.shadow_coord, in.world_pos, 0.0012) * in.open.x;
+    let sun = scene.key_color.rgb * scene.key_color.w * sun_past_shadows(vec3<f32>(0.0), in.world_pos) * mix(in.open.x, 1.0, 0.85 * blades_shade(in.world_pos));
     let facing = dot(n, l);
     // What shines through has passed the leaf's green twice.
     // White petals have no green to pass.
@@ -158,7 +140,10 @@ fn fs_leaf(in: PlantOutput) -> @location(0) vec4<f32> {
     let sky = mix(scene.ambient_ground.rgb, scene.ambient_sky.rgb, n.y * 0.5 + 0.5);
     let below = mix(scene.ambient_ground.rgb, scene.ambient_sky.rgb, -n.y * 0.5 + 0.5);
     lit += (in.color * sky + through * below * 0.8) * in.open.y;
-    lit += in.color * (fire_light(in.world_pos, n) + 0.5 * fire_light(in.world_pos, -n));
+    let glow = fire_light_open(in.world_pos, n) + 0.5 * fire_light_open(in.world_pos, -n);
+    if (glow.x > 0.004) {
+        lit += in.color * glow * fire_past_shadows(in.world_pos, vec3<f32>(0.0));
+    }
     // Wax on the leaf mirrors the sun and the sky.
     let shine = cook_torrance_spec(n, v, l, clamp(obj.pbr_params.x, 0.2, 1.0), vec3<f32>(0.04));
     lit += min(shine, vec3<f32>(1.5)) * sun * max(facing, 0.0) * 0.6;
@@ -180,6 +165,7 @@ fn patches(p: vec2<f32>) -> f32 {
 // Bark (uv: way around, m, and along, m) and soil (metallic = 1).
 @fragment
 fn fs_matte(in: VertexOutput) -> @location(0) vec4<f32> {
+    pixel = in.clip_position.xy;
     let l = normalize(-scene.key_dir.xyz);
     var n = normalize(in.world_normal);
     var color = obj.base_color.rgb;
@@ -193,7 +179,7 @@ fn fs_matte(in: VertexOutput) -> @location(0) vec4<f32> {
         let marks = smoothstep(0.62, 0.72, patches(in.uv * vec2<f32>(7.0, 26.0))) * obj.pbr_params.z;
         color = mix(color * (0.55 + 0.75 * r), vec3<f32>(0.03, 0.028, 0.026), marks);
     }
-    let sun = scene.key_color.rgb * scene.key_color.w * sun_past_shadows(in.shadow_coord, in.world_pos, 0.0016);
+    let sun = scene.key_color.rgb * scene.key_color.w * sun_past_shadows(n, in.world_pos);
     let sky = mix(scene.ambient_ground.rgb, scene.ambient_sky.rgb, n.y * 0.5 + 0.5);
-    return finish(color * (sun * max(dot(n, l), 0.0) / PI + sky * obj.extra_params.x + fire_light(in.world_pos, n)), in.world_pos);
+    return finish(color * (sun * max(dot(n, l), 0.0) / PI + sky * obj.extra_params.x * contact() + fire_light(in.world_pos, n)), in.world_pos);
 }

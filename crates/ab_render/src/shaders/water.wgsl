@@ -20,6 +20,7 @@ fn ripple_slope(p: vec2<f32>, time: f32, dist: f32) -> vec2<f32> {
 
 @fragment
 fn fs_water(in: VertexOutput) -> @location(0) vec4<f32> {
+    pixel = in.clip_position.xy;
     let to_eye = scene.camera_pos.xyz - in.world_pos;
     let dist = length(to_eye);
     let v = to_eye / dist;
@@ -37,7 +38,7 @@ fn fs_water(in: VertexOutput) -> @location(0) vec4<f32> {
     var gloss = vec3<f32>(0.0);
     let l_key = normalize(-scene.key_dir.xyz);
     let rough = obj.pbr_params.x;
-    let key = scene.key_color.rgb * scene.key_color.w * cloud_light(in.world_pos);
+    let key = scene.key_color.rgb * scene.key_color.w * sun_past_shadows(normalize(in.world_normal), in.world_pos);
     let fill = scene.fill_color.rgb * scene.fill_color.w;
     gloss += cook_torrance_spec(n, v, l_key, rough, f0) * key * max(dot(n, l_key), 0.0);
     let l_rim = normalize(-scene.rim_dir.xyz);

@@ -798,20 +798,19 @@ impl Game for WoodLabGame {
         ctx.set_sky(Some(settings));
 
         let tongues = self.tongues();
-        // The fire as one light, a little unsteady.
-        let shimmer = 0.88 + 0.12 * ((self.time * 11.0).sin() * 0.6 + (self.time * 17.3).sin() * 0.4);
+        // The fire as one light.
         let glows: f64 = self.fire.power() + self.fire.embers() * 0.25;
         let wild: f64 = tongues.iter().map(|t| t.power).sum();
         let light = if self.scene == CAMP {
-            [0.0, 0.42, 0.0, (glows / 60_000.0).sqrt() as f32 * 1.1 * shimmer]
+            (Vec3::Y * 0.50, (glows / 60_000.0).sqrt() as f32 * 1.1, 0.16)
         } else if self.scene == WILD && wild > 0.0 {
             let mid = tongues.iter().map(|t| ((t.from + t.tip) / 2.0) * t.power).sum::<DVec3>() / wild;
-            [mid.x as f32, mid.y as f32 + 1.0, mid.z as f32, (wild as f32 / 4.0e4).clamp(0.5, 40.0) * shimmer]
+            (mid.as_vec3() + Vec3::Y, (wild as f32 / 4.0e4).clamp(0.5, 40.0), 1.0)
         } else {
-            [0.0; 4]
+            (Vec3::ZERO, 0.0, 0.3)
         };
         let extent = [2.3, 1.8, 1.9, 13.0, 15.0][self.scene];
-        ctx.set_human_light_rig(HumanLightRig { shadow_focus: self.focus, shadow_extent: extent, fire: light, ..air.light_rig(far_ground) });
+        ctx.set_human_light_rig(HumanLightRig { shadow_focus: self.focus, shadow_extent: extent, ..air.light_rig(far_ground) }.with_flames(light.0, light.1, light.2, self.time));
 
         if !dusk && !self.smoke.puffs.is_empty() {
             ctx.set_ground_light(Some(smoke_shadow(&self.smoke, sun, self.focus, 80.0, SHADOW)));

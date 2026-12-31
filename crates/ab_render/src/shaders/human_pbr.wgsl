@@ -5,7 +5,7 @@ const PI: f32 = 3.14159265359;
 
 struct SceneUniform {
     view_proj: mat4x4<f32>,
-    light_vp: mat4x4<f32>,
+    light_vp: array<mat4x4<f32>, 3>, // near the eye, around the middle of the scene, far
     camera_pos: vec4<f32>,
     key_dir: vec4<f32>,
     key_color: vec4<f32>,      // xyz = color, w = intensity
@@ -17,6 +17,13 @@ struct SceneUniform {
     ambient_ground: vec4<f32>, // xyz = ground color, w = pixel size for hair
     cloud_shadow: vec4<f32>,   // corner x and z, 1 / size in x and z; zero size = no clouds, negative = does not repeat
     fire: vec4<f32>,           // place of a fire and its strength, 0 = none
+    smoke_shadow: vec4<f32>,   // as cloud_shadow, for smoke
+    shadow_half: vec4<f32>,    // half the width of each layer of shadows, m, 0 = not in use
+    shadow_range: vec4<f32>,   // depth of each layer, m
+    shadow_more: vec4<f32>,    // soft or not, spread of the sun, grass throws shadows, unused
+    fire_vp: array<mat4x4<f32>, 6>,
+    fire_more: vec4<f32>,      // size of the flames, nearest and farthest depth, m, and whether they throw shadows
+    screen: vec4<f32>,         // whether things shade each other where they touch, unused, 1 / size of the screen
 };
 
 struct ObjectUniform {
@@ -30,13 +37,19 @@ struct ObjectUniform {
 
 // Bind Group 0: Scene, 3-point lights, Shadow map, Pre-integrated LUT & detail textures
 @group(0) @binding(0) var<uniform> scene: SceneUniform;
-@group(0) @binding(1) var shadow_map: texture_depth_2d;
+@group(0) @binding(1) var shadow_map: texture_depth_2d_array;
 @group(0) @binding(2) var shadow_sampler: sampler_comparison;
 @group(0) @binding(3) var sss_lut: texture_2d<f32>;
 @group(0) @binding(4) var pore_normal_tex: texture_2d<f32>;
 @group(0) @binding(5) var eye_iris_tex: texture_2d<f32>;
 @group(0) @binding(6) var linear_sampler: sampler;
 @group(0) @binding(7) var cloud_shadow_map: texture_2d<f32>;
+@group(0) @binding(8) var smoke_shadow_map: texture_2d<f32>;
+// The same maps again, to read depths from.
+@group(0) @binding(9) var shadow_depth: texture_2d_array<f32>;
+@group(0) @binding(10) var fire_map: texture_depth_2d_array;
+@group(0) @binding(11) var fire_depth: texture_2d_array<f32>;
+@group(0) @binding(12) var contact_map: texture_2d<f32>;
 
 // Bind Group 1: Per-object model, material, and 64-bone skinning palette
 @group(1) @binding(0) var<uniform> obj: ObjectUniform;
@@ -56,7 +69,6 @@ struct VertexOutput {
     @location(1) world_normal: vec3<f32>,
     @location(2) world_tangent: vec4<f32>,
     @location(3) uv: vec2<f32>,
-    @location(4) shadow_coord: vec4<f32>,
 };
 
 @vertex
@@ -100,22 +112,28 @@ fn vs_main(v: SkinnedVertexInput) -> VertexOutput {
     let tan_len = length(raw_tan);
     let world_tan = select(vec3<f32>(1.0, 0.0, 0.0), raw_tan / tan_len, tan_len > 1e-5);
 
-    // Subtle normal-offset bias reduces shadow acne on curved faces without Peter Panning.
-    let shadow_world = vec4<f32>(world_pos.xyz + world_normal * 0.004, 1.0);
-
     var out: VertexOutput;
     out.clip_position = scene.view_proj * world_pos;
     out.world_pos = world_pos.xyz;
     out.world_normal = world_normal;
     out.world_tangent = vec4<f32>(world_tan, v.tangent.w);
     out.uv = v.uv;
-    out.shadow_coord = scene.light_vp * shadow_world;
     return out;
 }
 
 // Light of the fire on a surface, before its color. Flames are as large as a person, so they light around
 // corners a little. A zero normal takes light from all sides.
 fn fire_light(world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    let open = fire_light_open(world, n);
+    // Too weak to see, or facing away.
+    if (open.x < 0.002) {
+        return open;
+    }
+    return open * fire_past_shadows(world, n);
+}
+
+// The same without shadows.
+fn fire_light_open(world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     let to = scene.fire.xyz - world;
     let d2 = dot(to, to);
     let facing = select((dot(n, to) / sqrt(max(d2, 1e-6)) + 0.25) / 1.25, 0.5, dot(n, n) < 0.01);
@@ -341,7 +359,15 @@ fn cloud_light(p: vec3<f32>) -> f32 {
     // The map of a sky repeats; that of smoke (negative) ends at its edge.
     let away = abs(uv - vec2<f32>(0.5));
     let past = scene.cloud_shadow.z < 0.0 && max(away.x, away.y) > 0.49;
-    return select(light, 1.0, past || scene.cloud_shadow.z == 0.0);
+    return select(light, 1.0, past || scene.cloud_shadow.z == 0.0) * smoke_light(p);
+}
+
+// The same for smoke.
+fn smoke_light(p: vec3<f32>) -> f32 {
+    let uv = (p.xz - scene.smoke_shadow.xy) * abs(scene.smoke_shadow.zw);
+    let light = textureSampleLevel(smoke_shadow_map, linear_sampler, uv, 0.0).r;
+    let away = abs(uv - vec2<f32>(0.5));
+    return select(light, 1.0, max(away.x, away.y) > 0.49 || scene.smoke_shadow.z == 0.0);
 }
 
 fn aces_filmic(x: vec3<f32>) -> vec3<f32> {
@@ -355,6 +381,7 @@ fn aces_filmic(x: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    pixel = in.clip_position.xy;
     // 1. Reconstruct orthonormal TBN frame (safe fallback for degenerate tangents).
     let n_geom = normalize(in.world_normal);
     let t_raw = in.world_tangent.xyz - n_geom * dot(in.world_tangent.xyz, n_geom);
@@ -385,30 +412,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let pore_texels = length(fwidth(in.uv)) * max(obj.sss_and_detail.w, 0.01) * 256.0;
     let pore_fade = clamp(1.6 / max(pore_texels, 1e-3), 0.0, 1.0);
 
-    // 2. 3x3 PCF Soft Shadow sampling (executed unconditionally in uniform control flow).
-    let proj = in.shadow_coord.xyz / max(in.shadow_coord.w, 1e-5);
-    let shadow_uv = vec2<f32>(proj.x * 0.5 + 0.5, 0.5 - proj.y * 0.5);
-    let ndotl_key_raw = max(dot(n_geom, l_key), 0.0);
-    let slope_bias = max(0.0014 * (1.0 - ndotl_key_raw), 0.00045);
-    let compare_depth = clamp(proj.z - slope_bias, 0.0, 1.0);
-    let texel_size = vec2<f32>(1.0) / vec2<f32>(textureDimensions(shadow_map));
-
-    var pcf_sum = 0.0;
-    for (var sy = -1; sy <= 1; sy = sy + 1) {
-        for (var sx = -1; sx <= 1; sx = sx + 1) {
-            let sample_uv = clamp(
-                shadow_uv + vec2<f32>(f32(sx), f32(sy)) * texel_size * 1.25,
-                vec2<f32>(0.0),
-                vec2<f32>(1.0),
-            );
-            pcf_sum += textureSampleCompare(shadow_map, shadow_sampler, sample_uv, compare_depth);
-        }
-    }
-    let in_shadow_bounds =
-        shadow_uv.x >= 0.0 && shadow_uv.x <= 1.0 &&
-        shadow_uv.y >= 0.0 && shadow_uv.y <= 1.0 &&
-        proj.z >= 0.0 && proj.z <= 1.0;
-    let key_shadow = select(1.0, pcf_sum / 9.0, in_shadow_bounds) * cloud_light(in.world_pos);
+    // 2. Sunlight past things, clouds and smoke.
+    let key_shadow = sun_past_shadows(n_geom, in.world_pos);
 
     // Unpack material parameters.
     let albedo = obj.base_color.rgb;
@@ -424,7 +429,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let curvature_scale = max(obj.extra_params.y, 0.01);
 
     // Soft hemisphere cavity AO approximation.
-    let hemi_ao = mix(1.0, clamp(0.65 + 0.35 * (n_geom.y * 0.5 + 0.5), 0.55, 1.0), ao_strength);
+    let hemi_ao = mix(1.0, clamp(0.65 + 0.35 * (n_geom.y * 0.5 + 0.5), 0.55, 1.0), ao_strength) * contact();
 
     var lit = vec3<f32>(0.0);
 
