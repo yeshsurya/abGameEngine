@@ -25,6 +25,7 @@ members = [
     "games/weather_lab",
     "games/plant_lab",
     "games/wood_lab",
+    "games/mud_lab",
 ]
 
 [workspace.package]

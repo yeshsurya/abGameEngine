@@ -4,6 +4,7 @@
 //! - [`wood`]: kinds of wood, and pieces that bend, snap, soak, dry and char.
 //! - [`fire`]: flames, embers and sparks on wood.
 //! - [`smoke`]: soot, tar and steam that rise, bend, mix and dim the light.
+//! - [`ground`]: soil that soaks, bears, slides, flows as mud and washes away.
 //! - [`rigid`]: boxes, spheres, capsules and convex hulls that collide, stack, slide and roll.
 //! - [`metal`]: bars, tubes, frames and sheets that flex, stay bent and break.
 //! - [`water`]: tanks and pools of real water that splash, slosh and push things around.
@@ -23,6 +24,7 @@
 
 pub mod air;
 pub mod fire;
+pub mod ground;
 pub mod lightning;
 pub mod material;
 pub mod metal;
@@ -40,6 +42,7 @@ pub mod wood;
 pub mod world;
 
 pub use fire::Fire;
+pub use ground::Ground;
 pub use lightning::Lightning;
 pub use material::{Metal, ROOM_TEMPERATURE};
 pub use metal::{MetalFrame, Section};

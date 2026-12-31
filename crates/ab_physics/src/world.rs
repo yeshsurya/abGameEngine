@@ -3,6 +3,7 @@
 use ab_math::gravity::world_gravity::EARTH;
 use ab_math::{DVec3, Gravity};
 
+use crate::ground::Ground;
 use crate::metal::MetalFrame;
 use crate::rigid::{RigidBody, RigidWorld};
 use crate::sea::Sea;
@@ -19,6 +20,8 @@ pub struct PhysicsWorld {
     /// Tanks and pools. Rigid bodies float in them; metal frames do not feel water yet.
     pub waters: Vec<Water>,
     pub sea: Option<Sea>,
+    /// Soil that bodies sink into. Turn the floor of `rigid` off, or place it below.
+    pub ground: Option<Ground>,
     /// Air that moves and slows things. Without it they move as in a vacuum.
     pub wind: Option<Wind>,
     /// Wings of bodies. The air then acts on a winged body through its wings alone.
@@ -46,6 +49,13 @@ impl PhysicsWorld {
     /// Scene on flat ground with this wind.
     pub fn with_wind(wind: Wind) -> Self {
         Self { wind: Some(wind), ..Default::default() }
+    }
+
+    /// Scene on soft ground.
+    pub fn with_ground(ground: Ground) -> Self {
+        let mut world = Self { ground: Some(ground), ..Default::default() };
+        world.rigid.floor = false;
+        world
     }
 
     pub fn add_body(&mut self, body: RigidBody) -> usize {
@@ -123,6 +133,11 @@ impl PhysicsWorld {
                 frame.feel(wind);
             }
         }
+        let pull = gravity.at(DVec3::ZERO).length();
+        if let Some(ground) = &mut self.ground {
+            ground.step(dt as f32);
+            ground.meet(&mut self.rigid.bodies);
+        }
         for _ in 0..parts {
             let before = self.press(part);
             for k in 0..n {
@@ -138,6 +153,9 @@ impl PhysicsWorld {
                 }
                 if let Some(sea) = &mut self.sea {
                     sea.carry(h, k % 4 == 0, &mut self.rigid.bodies);
+                }
+                if let Some(ground) = &mut self.ground {
+                    ground.carry(h, pull, &mut self.rigid.bodies);
                 }
                 if let Some(wind) = &self.wind {
                     if k % 4 == 0 || self.gusts.at.len() != self.rigid.bodies.len() {

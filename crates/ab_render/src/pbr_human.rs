@@ -87,6 +87,8 @@ pub enum ShaderMode {
     Wood = 12,
     /// Flames, smoke and sparks. Light is added, so submit them last; they cast no shadows.
     Fire = 13,
+    /// Soil, puddles and mud, with the state of each spot in the mesh; see `mud.wgsl`.
+    Ground = 14,
 }
 
 /// Physically-based material parameters for human skin, eyes, hair, and standard props/clothing.
@@ -262,6 +264,11 @@ impl HumanMaterial {
             curvature_scale: time % 1000.0,
             ..Self::standard([color[0], color[1], color[2], 1.0])
         }
+    }
+
+    /// Soil, puddles and mud. Colors and state come with the mesh.
+    pub fn ground(time: f32) -> Self {
+        Self { shader_mode: ShaderMode::Ground, ao_strength: 1.0, curvature_scale: time % 1000.0, ..Self::standard([1.0; 4]) }
     }
 
     /// Flames, smoke and sparks. Their colors come with the mesh.
@@ -523,6 +530,7 @@ pub struct HumanPbrPipeline {
     solid_pipeline: wgpu::RenderPipeline,
     water_pipeline: wgpu::RenderPipeline,
     leaf_shadow_pipeline: wgpu::RenderPipeline,
+    ground_pipeline: wgpu::RenderPipeline,
     wood_pipeline: wgpu::RenderPipeline,
     fire_pipeline: wgpu::RenderPipeline,
     grass_pipeline: wgpu::RenderPipeline,
@@ -962,7 +970,9 @@ impl HumanPbrPipeline {
                     include_str!("shaders/debug_overlay.wgsl"),
                     include_str!("shaders/water.wgsl"),
                     include_str!("shaders/plants.wgsl"),
-                    include_str!("shaders/fire.wgsl")
+                    include_str!("shaders/fire.wgsl"),
+                    "\n",
+                    include_str!("shaders/mud.wgsl")
                 )
                 .into(),
             ),
@@ -1075,6 +1085,7 @@ impl HumanPbrPipeline {
         let matte_pipeline = plant_pipeline("matte_pipeline", "vs_main", "fs_matte", Some(wgpu::Face::Back));
 
         let wood_pipeline = plant_pipeline("wood_pipeline", "vs_main", "fs_wood", Some(wgpu::Face::Back));
+        let ground_pipeline = plant_pipeline("ground_pipeline", "vs_ground", "fs_ground", Some(wgpu::Face::Back));
         let fire_pipeline = make_scene_pipeline(
             "fire_pipeline",
             "vs_fire",
@@ -1087,6 +1098,7 @@ impl HumanPbrPipeline {
 
         Self {
             wood_pipeline,
+            ground_pipeline,
             fire_pipeline,
             leaf_shadow_pipeline,
             grass_pipeline,
@@ -1346,6 +1358,7 @@ impl HumanPbrPipeline {
                 ShaderMode::Matte => &self.matte_pipeline,
                 ShaderMode::Wood => &self.wood_pipeline,
                 ShaderMode::Fire => &self.fire_pipeline,
+                ShaderMode::Ground => &self.ground_pipeline,
                 _ => &self.scene_pipeline,
             });
             pass.set_bind_group(1, &slot.bind_group, &[]);
