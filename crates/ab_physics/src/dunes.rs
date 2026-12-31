@@ -8,15 +8,19 @@
 //! - Wind that starts it: Bagnold (1941), 0.1 of the root of grain weight over air density; once going it goes on at 0.82 of that.
 //! - How much moves: the formula of Kok et al. (2012), with a factor of 5. Damp sand: Fecan et al. (1999), from memory.
 //! - Speed-up over slopes and the still air behind crests: after Kroy, Sauermann & Herrmann (2002), much simplified.
+//! - Piles before and behind things: Poppema et al. (2021), whose size goes with width^(2/3) height^(1/3) and whose crest
+//!   upwind lies 0.1 m + 0.8 times that away; tails behind narrow to a point as Hesp (1981) saw.
 //! - Dust set free: Marticorena & Bergametti (1995) by share of clay, from memory.
 //! - Dust storms run ahead of cold air from thunderstorms: speed 0.77 sqrt(g' H), as heavy fluids do.
 //!
-//! Estimates: how much wind rises on a slope, dust near the ground and its falling off with height in a storm.
+//! Estimates: how much wind rises on a slope, how calm it is behind things and how long their tails get, dust near the
+//! ground and its falling off with height in a storm.
 
 use ab_math::{DVec3, Vec3};
 
 use crate::ground::{Ground, Soil};
 use crate::smoke::{washout, Mix, Puff};
+use crate::rigid::RigidBody;
 use crate::wind::Wind;
 
 const AIR: f32 = 1.2;
@@ -49,6 +53,19 @@ pub fn hopping(friction: f32, stops: f32) -> f32 {
     5.0 * AIR / G * stops * (friction * friction - stops * stops).max(0.0)
 }
 
+/// What a body does to the wind over one column.
+#[derive(Clone, Copy, Debug)]
+struct Lee {
+    /// Wind there against that over open ground.
+    share: f32,
+    /// How far eddies sweep sand to the left of the wind on each meter of its way.
+    sweeps: f32,
+    /// A body stands on it.
+    shut: bool,
+}
+
+const OPEN: Lee = Lee { share: 1.0, sweeps: 0.0, shut: false };
+
 /// Sand on the move over a [`Ground`].
 #[derive(Clone, Debug, Default)]
 pub struct Drift {
@@ -62,8 +79,17 @@ pub struct Drift {
     pub gained: f64,
     /// Dust set free, kg/s over all of the ground.
     pub dust: f64,
-    order: Vec<u32>,
-    toward: [f64; 2],
+    lee: Vec<Lee>,
+}
+
+/// Size that sets how far sand piles up around a thing, m, from its width across the wind and its height.
+pub fn pile_scale(wide: f32, high: f32) -> f32 {
+    (wide * wide * high).cbrt()
+}
+
+/// How far upwind of a thing the crest of the pile before it lies, m.
+pub fn pile_ahead(scale: f32) -> f32 {
+    0.1 + 0.8 * scale
 }
 
 impl Drift {
@@ -71,67 +97,201 @@ impl Drift {
         Self { haste, ..Default::default() }
     }
 
+    /// Hopping sand over a place, kg/(m s).
+    pub fn at(&self, ground: &Ground, x: f32, z: f32) -> f32 {
+        ground.slot(x, z).and_then(|i| self.flux.get(i)).copied().unwrap_or(0.0)
+    }
+
+    /// Lets bodies on the ground break the wind, for the steps that follow. Call it again when they move or get buried.
+    pub fn shelter(&mut self, ground: &Ground, wind: &Wind, speed: f32, bodies: &[RigidBody]) {
+        self.lee.clear();
+        self.lee.resize(ground.columns.len(), OPEN);
+        let way = wind.direction();
+        let side = DVec3::new(-way.z, 0.0, way.x);
+        for b in bodies {
+            if b.velocity.length_squared() > 0.25 || !b.position.is_finite() {
+                continue;
+            }
+            let (back, front) = b.span(way);
+            let (left, right) = b.span(side);
+            let (low, high) = b.span(DVec3::Y);
+            let (wide, middle) = ((right - left) as f32, (right + left) / 2.0);
+            // Open sand upwind of it.
+            let before = way * (back - 0.5 * f64::from(wide)) + side * middle;
+            let base = ground.height(before.x as f32, before.z as f32);
+            let tall = high as f32 - base;
+            if tall < 0.03 || low as f32 > base + 0.3 * tall {
+                continue;
+            }
+            let scale = pile_scale(wide, tall);
+            // Tails grow with the wind.
+            let long = 5.0 * scale * (speed / 10.0).clamp(0.5, 1.6);
+            let crest = pile_ahead(scale);
+            let far = f64::from(2.5 * crest);
+            let corners = [(back - far, -1.0), (back - far, 1.0), (front + f64::from(long), -1.0), (front + f64::from(long), 1.0)].map(|(a, s)| way * a + side * (middle + s * f64::from(wide * 1.3)));
+            let ends = |of: fn(&DVec3) -> f64, corner: f32, most: usize| {
+                let v = corners.iter().map(of);
+                let (a, b) = (v.clone().fold(f64::MAX, f64::min), v.fold(f64::MIN, f64::max));
+                let to = |v: f64| (((v as f32 - corner) / ground.cell).floor().max(0.0) as usize).min(most);
+                to(a)..to(b + f64::from(ground.cell))
+            };
+            for k in ends(|c| c.z, ground.corner[1], ground.count[1]) {
+                for i in ends(|c| c.x, ground.corner[0], ground.count[0]) {
+                    let j = i + k * ground.count[0];
+                    let [x, z] = ground.place(j);
+                    let top = ground.columns[j].top;
+                    let p = DVec3::new(f64::from(x), f64::from(top), f64::from(z));
+                    let l = &mut self.lee[j];
+                    if p.y + 0.04 < high && b.distance(p + DVec3::Y * 0.04).0 < 0.0 {
+                        l.shut = true;
+                        continue;
+                    }
+                    let (along, off) = (p.dot(way), (p.dot(side) - middle).abs() as f32);
+                    let hand = (p.dot(side) - middle).signum() as f32;
+                    let (after, ahead) = ((along - (back + front) / 2.0) as f32, (back - along) as f32);
+                    if after > 0.0 {
+                        // Calm air behind it, which narrows and gets lower.
+                        let t = ((along - front) as f32 / long).max(0.0);
+                        let half = 0.5 * wide * (1.0 - t);
+                        // Two eddies behind it turn inward and bring sand from both sides.
+                        if t < 1.0 && off < half + 0.5 * wide {
+                            l.sweeps -= 0.35 * hand * (off / (0.3 * wide)).min(1.0);
+                        }
+                        if t < 1.0 && off < half {
+                            let lid = base + tall * (1.0 - t);
+                            let calm = ((lid - top) / (0.2 * tall)).clamp(0.0, 1.0) * ((half - off) / (0.15 * wide)).min(1.0);
+                            l.share *= 1.0 - 0.85 * calm;
+                            continue;
+                        }
+                    }
+                    if ahead > 0.0 {
+                        // Air that is held up before it, and turns down and digs at its foot.
+                        let sideways = (-(off / (0.6 * wide)).powi(2)).exp();
+                        let dams = 0.75 * (-((ahead - crest) / (0.4 * crest)).powi(2)).exp() * ((base + 0.2 * tall - top) / (0.1 * tall)).clamp(0.0, 1.0);
+                        let digs = 0.25 * (1.0 - ahead / (0.4 * crest)).max(0.0);
+                        l.share *= 1.0 + (digs - dams) * sideways;
+                    } else if after < scale && off < wide {
+                        // It speeds up around the sides.
+                        l.share *= 1.0 + 0.2 * (1.0 - (off - 0.5 * wide).max(0.0) / (0.5 * wide));
+                    }
+                }
+            }
+        }
+    }
+
     /// Lets wind of a speed 10 m up blow for `dt` s. Only soils that are sand hop.
     pub fn step(&mut self, ground: &mut Ground, wind: &Wind, speed: f32, dt: f32) {
         let [n, m] = ground.count;
         let cell = ground.cell;
         let way = wind.direction().as_vec3();
-        if self.order.len() != n * m || self.toward != wind.toward {
-            self.toward = wind.toward;
-            self.order = (0..(n * m) as u32).collect();
-            let along = |i: u32| (i as usize % n) as f32 * way.x + (i as usize / n) as f32 * way.z;
-            self.order.sort_by(|a, b| along(*a).total_cmp(&along(*b)));
+        if self.lee.len() != n * m {
+            self.lee = vec![OPEN; n * m];
         }
+        // Row by row along the axis nearest to the wind. All that leaves one row lands in the next, so no sand gets lost.
+        let by_x = way.x.abs() >= way.z.abs();
+        let (rows, wide) = if by_x { (n, m) } else { (m, n) };
+        let (ahead, aside) = if by_x { (way.x, way.z) } else { (way.z, way.x) };
+        let slot = |r: usize, j: usize| {
+            let r = if ahead < 0.0 { rows - 1 - r } else { r };
+            if by_x { r + j * n } else { j + r * n }
+        };
+        let (share_ahead, shift) = (ahead.abs(), aside / ahead.abs());
+        let long = cell / share_ahead;
+        // Grains also scatter sideways, a hand for each meter or so.
+        let scatter = (0.02 / cell).min(0.2);
+        let left = if by_x { way.x.signum() } else { -way.z.signum() };
         let friction = friction_speed(speed);
         let mut flux = vec![0.0_f32; n * m];
-        // Height of the still air behind crests.
-        let mut still = vec![f32::NEG_INFINITY; n * m];
         let mut change = vec![0.0_f32; n * m];
+        // What lands in the row, its share that comes from within, and the height of still air behind crests.
+        let (mut lands, mut known) = (vec![0.0_f32; wide], vec![0.0_f32; wide]);
+        let mut still = vec![f32::NEG_INFINITY; wide];
         self.dust = 0.0;
         let top = |x: f32, z: f32| -> f32 { ground.height(ground.corner[0] + (x + 0.5) * cell, ground.corner[1] + (z + 0.5) * cell) };
-        for &i in &self.order {
-            let i = i as usize;
-            let (x, z) = ((i % n) as f32, (i / n) as f32);
-            let c = ground.columns[i];
-            let soil = ground.soils[c.soil as usize];
-            // What comes from one step upwind, between columns.
-            let (ux, uz) = (x - way.x, z - way.z);
-            let outside = ux < -0.01 || uz < -0.01 || ux > n as f32 - 0.99 || uz > m as f32 - 0.99;
-            let from = |a: &[f32]| -> f32 {
-                let (i0, k0) = (ux.max(0.0).floor() as usize, uz.max(0.0).floor() as usize);
-                let (fx, fz) = (ux.max(0.0) - i0 as f32, uz.max(0.0) - k0 as f32);
-                let at = |i: usize, k: usize| a[i.min(n - 1) + k.min(m - 1) * n];
-                let mut sum = 0.0;
-                for (i, k, w) in [(i0, k0, (1.0 - fx) * (1.0 - fz)), (i0 + 1, k0, fx * (1.0 - fz)), (i0, k0 + 1, (1.0 - fx) * fz), (i0 + 1, k0 + 1, fx * fz)] {
-                    if w > 1e-3 {
-                        sum += w * at(i, k);
+        for r in 0..rows {
+            let stops_at = |i: usize| {
+                let c = &ground.columns[i];
+                let soil = &ground.soils[c.soil as usize];
+                0.82 * starts_to_hop(soil.grain) * damp_holds(soil, c.wet)
+            };
+            for j in 0..wide {
+                lands[j] += (1.0 - known[j]).max(0.0) * self.comes_in * hopping(friction, stops_at(slot(r, j)));
+            }
+            // What meets a body goes around it.
+            let mut j = 0;
+            while j < wide {
+                if !self.lee[slot(r, j)].shut {
+                    j += 1;
+                    continue;
+                }
+                let first = j;
+                while j < wide && self.lee[slot(r, j)].shut {
+                    j += 1;
+                }
+                for k in first..j {
+                    let left = first > 0 && (k - first < j - 1 - k || j == wide);
+                    let to = if left { first - 1 } else { j };
+                    if to < wide {
+                        lands[to] += std::mem::take(&mut lands[k]);
                     }
                 }
-                sum
-            };
-            let stops = 0.82 * starts_to_hop(soil.grain) * damp_holds(&soil, c.wet);
-            // Wind presses on the rising side of a hill and more so near its crest.
-            let rise = (top(x + 2.0 * way.x, z + 2.0 * way.z) - top(x - 2.0 * way.x, z - 2.0 * way.z)) / (4.0 * cell);
-            let long = (top(x, z) - 0.5 * (top(x + 8.0 * way.x, z + 8.0 * way.z) + top(x - 8.0 * way.x, z - 8.0 * way.z))) / (8.0 * cell);
-            let more = (1.0 + 4.0 * long + 0.5 * rise).clamp(0.2, 2.6);
-            // Still air reaches down from the crest at 1 in 4 or so.
-            let reach = if outside { f32::NEG_INFINITY } else { from(&still) - 0.25 * cell };
-            let hidden = c.top < reach - 0.02;
-            still[i] = c.top.max(reach);
-            let here = if hidden { 0.0 } else { friction * more.sqrt() };
-            let full = if soil.fine < 0.3 && c.flow < 1e-3 { hopping(here, stops) } else { 0.0 };
-            let comes = if outside { self.comes_in * hopping(friction, stops) } else { from(&flux) };
-            // It takes a while to pick up, but falls at once in still air.
-            let share = 1.0 - (-cell / if full > comes { CATCHES_UP } else { 0.4 * CATCHES_UP }).exp();
-            let mut goes = comes + (full - comes) * share;
-            let bulk = soil.density(0.0);
-            let there = (c.top - c.rock) * bulk * cell / (dt * self.haste).max(1e-6);
-            goes = goes.min(comes + 0.2 * there);
-            flux[i] = goes;
-            change[i] = (comes - goes) / (cell * bulk) * dt * self.haste;
-            // Grains that land knock dust loose: more with clay between them.
-            let clay = (0.02 + 0.1 * soil.fine).min(0.2);
-            self.dust += f64::from(goes * 100.0 * 10.0_f32.powf(13.4 * clay - 6.0) * cell * cell);
+            }
+            let mut next = (vec![0.0_f32; wide], vec![0.0_f32; wide]);
+            let old = std::mem::take(&mut still);
+            still = vec![0.0; wide];
+            for j in 0..wide {
+                let i = slot(r, j);
+                let (x, z) = ((i % n) as f32, (i / n) as f32);
+                let c = ground.columns[i];
+                let soil = ground.soils[c.soil as usize];
+                let comes = lands[j];
+                let mut goes = comes;
+                // Still air reaches down from the crest at 1 in 4 or so.
+                let from = j as f32 - shift;
+                let reach = if r == 0 || from < 0.0 || from > (wide - 1) as f32 {
+                    f32::NEG_INFINITY
+                } else {
+                    let (a, f) = (from.floor() as usize, from.fract());
+                    old[a] * (1.0 - f) + old[(a + 1).min(wide - 1)] * f - 0.25 * long
+                };
+                still[j] = c.top.max(reach);
+                let lee = self.lee[i];
+                if !lee.shut {
+                    let stops = stops_at(i);
+                    // Wind presses on the rising side of a hill and more so near its crest.
+                    let rise = (top(x + 2.0 * way.x, z + 2.0 * way.z) - top(x - 2.0 * way.x, z - 2.0 * way.z)) / (4.0 * cell);
+                    let bulge = (top(x, z) - 0.5 * (top(x + 8.0 * way.x, z + 8.0 * way.z) + top(x - 8.0 * way.x, z - 8.0 * way.z))) / (8.0 * cell);
+                    let more = (1.0 + 4.0 * bulge + 0.5 * rise).clamp(0.2, 2.6);
+                    let hidden = c.top < reach - 0.02;
+                    let here = if hidden { 0.0 } else { friction * more.sqrt() * lee.share };
+                    let full = if soil.fine < 0.3 && c.flow < 1e-3 { hopping(here, stops) } else { 0.0 };
+                    // It takes a while to pick up, but falls at once in still air.
+                    let share = 1.0 - (-long / if full > comes { CATCHES_UP } else { 0.4 * CATCHES_UP }).exp();
+                    let bulk = soil.density(0.0);
+                    let there = (c.top - c.rock).max(0.0) * bulk * cell / (dt * self.haste * share_ahead).max(1e-6);
+                    goes = (comes + (full - comes) * share).min(comes + 0.2 * there);
+                    change[i] = (comes - goes) * share_ahead / (cell * bulk) * dt * self.haste;
+                    // Grains that land knock dust loose: more with clay between them.
+                    let clay = (0.02 + 0.1 * soil.fine).min(0.2);
+                    self.dust += f64::from(goes * 100.0 * 10.0_f32.powf(13.4 * clay - 6.0) * cell * cell);
+                    flux[i] = goes;
+                }
+                let to = j as f32 + shift + (lee.sweeps * left).clamp(-0.9, 0.9);
+                let (a, f) = (to.floor(), to - to.floor());
+                for (q, w) in [(a, 1.0 - f), (a + 1.0, f)] {
+                    if q < 0.0 || q >= wide as f32 {
+                        continue;
+                    }
+                    let q = q as usize;
+                    for (q, w) in [(q.saturating_sub(1), scatter * w), (q, (1.0 - 2.0 * scatter) * w), ((q + 1).min(wide - 1), scatter * w)] {
+                        next.0[q] += w * goes;
+                    }
+                }
+                // Where wind blows in over the side, sand comes with it.
+                let from = j as f32 - shift;
+                next.1[j] = (from + 1.0).clamp(0.0, 1.0).min((wide as f32 - from).clamp(0.0, 1.0));
+            }
+            (lands, known) = next;
         }
         for (i, d) in change.iter().enumerate() {
             let c = &mut ground.columns[i];

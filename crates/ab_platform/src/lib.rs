@@ -483,6 +483,7 @@ fn map_key(code: WinitKey) -> Option<KeyCode> {
         WinitKey::Digit3 => Some(KeyCode::Key3),
         WinitKey::Digit4 => Some(KeyCode::Key4),
         WinitKey::Digit5 => Some(KeyCode::Key5),
+        WinitKey::Digit6 => Some(KeyCode::Key6),
         _ => None,
     }
 }

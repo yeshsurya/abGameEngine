@@ -27,7 +27,7 @@ pub mod prelude {
     pub use crate::character::{muscle_mesh, skeleton_debug_mesh, Character};
     pub use crate::cloth::cloth_mesh;
     pub use crate::clouds::{cloud_volume, LiveSky};
-    pub use crate::earth::{dusty_light, grains_mesh, lava_draw, lava_mesh, with_dust};
+    pub use crate::earth::{dusty_light, grains_mesh, lava_draw, lava_mesh, sand_streaks, stream_over, with_dust, worn_mesh};
     pub use crate::ground::{ground_draw, ground_mesh};
     pub use crate::metal::{metal_mesh, shape_mesh};
     pub use crate::timber::{beam_mesh, fire_mesh, smoke_shadow, timber_draw, timber_look, timber_mesh};

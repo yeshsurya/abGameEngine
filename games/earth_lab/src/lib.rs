@@ -1,24 +1,27 @@
-//! `earth_lab` — stones in mud, sandcastles, dunes, a dust storm and lava.
+//! `earth_lab` — stones in mud, sandcastles, dunes, a dust storm, lava and a sandstorm.
 //!
-//! - `1` to `5` or `Tab`: choose the scene
+//! - `1` to `6` or `Tab`: choose the scene
 //!   1. stones sink in thin mud and rest on thick; boulders part a mudflow
 //!   2. three sandcastles: dry, damp, and one that the tide reaches
 //!   3. dunes that walk in the wind
 //!   4. a dust storm rolls in, and rain washes it out
 //!   5. lava runs to crates and into a pond
-//! - `Space`: drop stones (1), a ball on each castle (2), new sand (3), send the storm again (4), more lava (5)
+//!   6. a sandstorm buries stones, wears posts and rolls light things away
+//! - `Space`: drop stones (1), a ball on each castle (2), new sand (3), send the storm again (4), more lava (5), new light things (6)
 //! - `Q`    : rain on or off (all but 2)
-//! - `Up` `Down`: more or less wind (3)
-//! - `W` `S`: time for dunes and for cooling runs faster or slower (3, 5)
+//! - `Up` `Down`: more or less wind (3, 6)
+//! - `W` `S`: time for dunes, for cooling and for wear runs faster or slower (3, 5, 6)
 //! - `R`    : start the scene over
 //! - Drag / scroll: look around and zoom
 
 use ab_engine::clouds::sky_settings;
 use ab_engine::ground::{ground_draw, ground_mesh};
 use ab_engine::math::{DQuat, DVec3};
+use ab_engine::physics::blast::{starts_at, Blast, Worn, BRICK, GNEISS, GYPSUM};
 use ab_engine::physics::ground::{CLAY, LOAM, SAND};
 use ab_engine::physics::lava::FRESH;
 use ab_engine::physics::material::MILD_STEEL;
+use ab_engine::physics::smoke::{Mix, Puff};
 use ab_engine::physics::wood::PINE;
 use ab_engine::physics::{roughness, Smoke};
 use ab_engine::prelude::*;
@@ -26,13 +29,18 @@ use ab_engine::render::pbr_human::{HumanDrawCall, HumanLightRig, HumanMaterial, 
 use ab_engine::timber::empty_mesh;
 use std::collections::HashMap;
 
-const SCENES: usize = 5;
-const TITLES: [&str; SCENES] = ["stones", "sandcastles", "dunes", "dust storm", "lava"];
+const SCENES: usize = 6;
+const TITLES: [&str; SCENES] = ["stones", "sandcastles", "dunes", "dust storm", "lava", "sandstorm"];
 const STONES: usize = 0;
 const CASTLES: usize = 1;
 const DUNES: usize = 2;
 const STORM: usize = 3;
 const LAVA: usize = 4;
+const SANDSTORM: usize = 5;
+/// Half the size of the posts that sand wears.
+const POST: Vec3 = Vec3::new(0.16, 0.65, 0.16);
+/// How much faster than real the posts wear.
+const WEARS: f32 = 1.5e6;
 const FINE: bool = cfg!(not(target_arch = "wasm32"));
 const STONE: [f32; 3] = [0.30, 0.285, 0.265];
 /// Soil by volume in the two pits and in the mudflow.
@@ -64,6 +72,9 @@ pub struct EarthLabGame {
     castles: Vec<Grains>,
     drift: Drift,
     storm: Option<DustStorm>,
+    /// Bodies that sand wears.
+    posts: Vec<(usize, Worn)>,
+    streaks: usize,
     wind: f32,
     raining: bool,
     /// Seconds for which mud or lava still comes, and how much, m^3/s.
@@ -104,6 +115,8 @@ impl Default for EarthLabGame {
             castles: Vec::new(),
             drift: Drift::default(),
             storm: None,
+            posts: Vec::new(),
+            streaks: 0,
             wind: 0.0,
             raining: false,
             gush: 0.0,
@@ -179,6 +192,7 @@ impl EarthLabGame {
         self.things.clear();
         self.crates.clear();
         self.castles.clear();
+        self.posts.clear();
         self.fire = Fire::default();
         self.smoke = Smoke::new(if FINE { 9.0 } else { 4.5 }, if FINE { 200 } else { 80 });
         self.began = self.time;
@@ -262,6 +276,36 @@ impl EarthLabGame {
                     (self.yaw, self.pitch, self.distance, self.focus) = (0.55, 0.33, 31.0, Vec3::new(0.0, 0.5, 0.0));
                 }
             }
+            SANDSTORM => {
+                let (corner, cell, count) = grid(22.0, 13.0, 0.14);
+                let shape = |x: f32, z: f32| {
+                    let edge = smooth(11.0, 9.5, x.abs()) * smooth(6.5, 5.3, z.abs());
+                    (0.12 + edge * (0.18 + 0.02 * ((x * 0.8 + z * 0.5).sin() + (z * 1.3 - x * 0.3).cos())), 0.32)
+                };
+                let mut g = Ground::new(corner, cell, count, SAND, 0.02, shape);
+                g.haste = 60.0;
+                self.world = PhysicsWorld::with_ground(g);
+                self.world.wind = Some(Wind::new(17.0, [1.0, 0.10], 0.001, 9));
+                self.wind = 17.0;
+                self.drift = Drift::new(900.0);
+                self.drift.comes_in = 1.0;
+                for (x, z, s) in [(-3.4, -2.6, 0.62), (1.8, 2.9, 0.40), (-1.2, 3.9, 0.17), (-4.2, 1.2, 0.15), (0.2, -4.2, 0.19)] {
+                    let y = f64::from(self.soil().height(x, z));
+                    self.rock(s, DVec3::new(f64::from(x), y + 0.45 * s, f64::from(z)), true);
+                }
+                let turn = DQuat::from_rotation_y(-(0.10_f64).atan2(1.0));
+                // A wall across the wind.
+                let wall = RigidBody::new(Shape::Cuboid { half: DVec3::new(0.12, 0.45, 1.3) }, MILD_STEEL, DVec3::new(3.4, 0.62, -2.2), turn).fixed();
+                let body = self.world.add_body(wall);
+                self.things.push(Thing { body, color: [0.40, 0.33, 0.24] });
+                for (k, stuff) in [BRICK, GYPSUM, GNEISS].into_iter().enumerate() {
+                    let at = DVec3::new(-1.6, f64::from(POST.y) + 0.22, 0.95 * k as f64 - 0.9);
+                    let body = self.world.add_body(RigidBody::new(Shape::Cuboid { half: POST.as_dvec3() }, MILD_STEEL, at, turn).fixed());
+                    self.posts.push((body, Worn::new(stuff, 0.22, 2.0 * POST.y, 0.0)));
+                }
+                (self.yaw, self.pitch, self.distance, self.focus) = (0.30, 0.20, 8.6, Vec3::new(-0.3, 0.55, 0.0));
+                self.act();
+            }
             _ => {
                 let (corner, cell, count) = grid(15.0, 8.4, 0.12);
                 let shape = |x: f32, z: f32| {
@@ -337,13 +381,28 @@ impl EarthLabGame {
             }
             STORM => self.storm = Some(DustStorm::new(700.0, 9.0, DVec3::new(1.0, 0.0, 0.35), -900.0)),
             LAVA => self.gush = 40.0,
+            SANDSTORM if self.things.len() < 30 => {
+                // Empty cartons, a ball and a solid block that stays.
+                for k in 0..5_usize {
+                    let z = -3.6 + 1.9 * k as f64 + 0.4 * f64::from(self.random());
+                    let at = DVec3::new(-5.5 - 0.9 * f64::from(self.random()), 0.75, z);
+                    let (shape, density, color) = match k {
+                        1 => (Shape::Sphere { radius: 0.17 }, 25.0, [0.50, 0.07, 0.05]),
+                        3 => (Shape::Cuboid { half: DVec3::splat(0.14) }, 2300.0, [0.25, 0.25, 0.26]),
+                        _ => (Shape::Cuboid { half: DVec3::new(0.20, 0.15, 0.17) }, 25.0, [0.42, 0.27, 0.13]),
+                    };
+                    let turn = DQuat::from_rotation_y(f64::from(self.random()));
+                    let body = self.world.add_body(RigidBody::new(shape, MILD_STEEL, at, turn).with_density(density));
+                    self.things.push(Thing { body, color });
+                }
+            }
             _ => {}
         }
     }
 
     fn handle_input(&mut self, ctx: &AppContext, dt: f32) {
         let input = &ctx.input;
-        let keys = [KeyCode::Key1, KeyCode::Key2, KeyCode::Key3, KeyCode::Key4, KeyCode::Key5];
+        let keys = [KeyCode::Key1, KeyCode::Key2, KeyCode::Key3, KeyCode::Key4, KeyCode::Key5, KeyCode::Key6];
         let mut chosen = keys.iter().position(|k| input.is_key_just_pressed(*k));
         if input.is_key_just_pressed(KeyCode::Tab) {
             chosen = Some((self.scene + 1) % SCENES);
@@ -362,7 +421,7 @@ impl EarthLabGame {
             self.build();
         }
         let held = |k| f32::from(u8::from(input.is_key_down(k)));
-        self.wind = (self.wind + (held(KeyCode::Up) - held(KeyCode::Down)) * 4.0 * dt).clamp(0.0, 25.0);
+        self.wind = (self.wind + (held(KeyCode::Up) - held(KeyCode::Down)) * 4.0 * dt).clamp(0.0, 28.0);
         self.clock = (self.clock * (1.0 + (held(KeyCode::W) - held(KeyCode::S)) * dt)).clamp(0.1, 20.0);
         let drag = input.primary_drag_delta();
         self.yaw -= drag.x * 0.0065;
@@ -432,9 +491,40 @@ impl EarthLabGame {
                 }
                 self.frame = self.frame.wrapping_add(1);
             }
+            SANDSTORM => {
+                let blast = self.blast();
+                self.drift.haste = 900.0 * self.clock;
+                if let (Some(g), Some(w)) = (&mut self.world.ground, &mut self.world.wind) {
+                    w.speed = f64::from(self.wind);
+                    let bodies = &mut self.world.rigid.bodies;
+                    if self.frame % 4 == 0 {
+                        self.drift.shelter(g, w, self.wind, bodies);
+                        self.drift.step(g, w, self.wind, 4.0 * step);
+                    }
+                    blast.press(dt, &self.drift, g, bodies);
+                    for (b, worn) in &mut self.posts {
+                        worn.haste = WEARS * self.clock;
+                        worn.feel(step, &blast, &self.drift, g, &bodies[*b]);
+                    }
+                    // What has blown far away is gone.
+                    for b in bodies.iter_mut().filter(|b| !b.is_fixed() && b.position.y > -500.0) {
+                        if b.position.x.abs() > 10.8 || b.position.z.abs() > 6.3 {
+                            *b = b.clone().fixed();
+                            b.position = DVec3::new(0.0, -1000.0, 0.0);
+                        }
+                    }
+                }
+                self.frame = self.frame.wrapping_add(1);
+            }
             _ => self.burn(dt, rain),
         }
         self.world.step(dt);
+    }
+
+    /// Sand that streams with the wind of the moment.
+    fn blast(&self) -> Blast {
+        let way = self.world.wind.as_ref().map_or(Vec3::X, |w| w.direction().as_vec3());
+        Blast::new(SAND.grain, self.wind, way)
     }
 
     fn burn(&mut self, dt: f64, rain: f32) {
@@ -498,6 +588,22 @@ impl EarthLabGame {
                 });
                 format!("wind {:.0} m/s{} | highest {high:.1} m, up to {:.0} g/(m s) of sand hop, time x{:.0}{storm}", self.wind, if self.raining { ", rain" } else { "" }, hops * 1000.0, self.drift.haste)
             }
+            SANDSTORM => {
+                let g = self.soil();
+                let hops = self.drift.at(g, -8.0, 0.0);
+                let worn = self.posts.iter().map(|(_, w)| format!("{} {:.0} mm", w.stuff.name, w.waist().0 * 1000.0)).collect::<Vec<_>>().join(", ");
+                let high = g.columns.iter().map(|c| c.top).fold(0.0, f32::max);
+                format!(
+                    "wind {:.0} m/s (sand hops from {:.1}), {:.0} g/(m s), half of it below {:.0} cm | highest sand {:.0} cm, time x{:.0} | worn: {worn}, time x{:.1e}",
+                    self.wind,
+                    starts_at(SAND.grain),
+                    hops * 1000.0,
+                    self.blast().deep * std::f32::consts::LN_2 * 100.0,
+                    (high - 0.30) * 100.0,
+                    self.drift.haste,
+                    WEARS * self.clock
+                )
+            }
             _ => {
                 let l = self.world.lava.as_ref().expect("the scene has lava");
                 let hot = l.spots.iter().filter(|s| s.deep > 1e-3).map(|s| s.core).fold(0.0, f32::max);
@@ -529,7 +635,7 @@ impl Game for EarthLabGame {
         ctx.camera.far = 7000.0;
         ctx.camera.fov_y_radians = 44_f32.to_radians();
         let nothing = empty_mesh();
-        [self.ground, self.drops, self.lava, self.puffs, self.water] = [0; 5].map(|_| ctx.register_human_mesh(&nothing));
+        [self.ground, self.drops, self.lava, self.puffs, self.water, self.streaks] = [0; 6].map(|_| ctx.register_human_mesh(&nothing));
         self.grains = [0; 3].map(|_| ctx.register_human_mesh(&nothing));
         self.slots = (0..4).map(|_| ctx.register_human_mesh(&nothing)).collect();
         let mut plain = HumanMeshData { vertices: Vec::new(), indices: Vec::new() };
@@ -537,17 +643,17 @@ impl Game for EarthLabGame {
         quad([Vec3::new(-s, 0.0, -s), Vec3::new(-s, 0.0, s), Vec3::new(s, 0.0, s), Vec3::new(s, 0.0, -s)], Vec3::X, &mut plain);
         self.plain = ctx.register_human_mesh(&plain);
         self.build();
-        ab_engine::log::info!("EarthLab ready | 1-5/Tab: scene | Space: act | Q: rain | Up/Down: wind | W/S: clock | R: restart");
+        ab_engine::log::info!("EarthLab ready | 1-6/Tab: scene | Space: act | Q: rain | Up/Down: wind | W/S: clock | R: restart");
     }
 
     fn update(&mut self, ctx: &mut AppContext, dt: f32) {
         self.handle_input(ctx, dt);
         self.simulate(f64::from(dt));
         ctx.camera.set_orbit(self.focus, self.distance, self.yaw, self.pitch);
-        let desert = matches!(self.scene, DUNES | STORM);
+        let desert = matches!(self.scene, DUNES | STORM | SANDSTORM);
         if desert {
             let e = ctx.camera.eye;
-            ctx.camera.eye.y = e.y.max(self.soil().height(e.x, e.z) + 1.5);
+            ctx.camera.eye.y = e.y.max(self.soil().height(e.x, e.z) + if self.scene == SANDSTORM { 0.4 } else { 1.5 });
         }
         let eye = ctx.camera.eye;
         let look = (ctx.camera.target - eye).normalize_or(Vec3::NEG_Z);
@@ -555,6 +661,7 @@ impl Game for EarthLabGame {
             LAVA => Vec3::new(-0.35, 0.42, 0.75),
             DUNES => Vec3::new(0.70, 0.38, 0.45),
             STORM => Vec3::new(0.35, 0.45, 0.80),
+            SANDSTORM => Vec3::new(0.45, 0.40, 0.70),
             _ => Vec3::new(-0.55, 0.55, 0.50),
         }
         .normalize();
@@ -566,6 +673,11 @@ impl Game for EarthLabGame {
         if let Some(s) = &self.storm {
             rig = dusty_light(rig, s, eye, sun);
             air.intensity *= 0.15 + 0.85 * s.light(eye.as_dvec3(), sun) as f32;
+        }
+        if self.scene == SANDSTORM {
+            // The dust that grains knock loose hangs higher and dims the distance.
+            let q = self.drift.at(self.soil(), -8.0, 0.0);
+            rig.fog = rig.fog.max(0.05 * q);
         }
         let mut settings = sky_settings(air, 0.0, self.time);
         settings.ground = Some(far);
@@ -580,14 +692,19 @@ impl Game for EarthLabGame {
                 LAVA => -0.75,
                 _ => 0.0,
             };
-            ctx.replace_human_mesh(self.ground, ground_mesh(g, (!desert).then_some(base)));
+            let mut mesh = ground_mesh(g, (!desert).then_some(base));
+            if desert && self.drift.flux.len() == g.columns.len() {
+                let blast = self.blast();
+                stream_over(&mut mesh, g, &self.drift, &blast);
+            }
+            ctx.replace_human_mesh(self.ground, mesh);
             let mut d = ground_draw(self.ground, self.time);
             if desert {
                 let way = self.world.wind.as_ref().map_or(Vec3::X, |w| w.direction().as_vec3());
                 d.material = HumanMaterial::windy_sand(self.time, [way.x, way.z], 1.0);
             }
             draws.push(d);
-            draws.push(draw(self.plain, Mat4::from_translation(Vec3::Y * if desert { 0.34 } else { base + 0.02 }), HumanMaterial::soil((far * if desert { 1.08 } else { 0.9 }).to_array(), 0.85)));
+            draws.push(draw(self.plain, Mat4::from_translation(Vec3::Y * if self.scene == SANDSTORM { 0.10 } else if desert { 0.34 } else { base + 0.02 }), HumanMaterial::soil((far * if desert { 1.08 } else { 0.9 }).to_array(), 0.85)));
         } else {
             draws.push(draw(self.plain, Mat4::IDENTITY, HumanMaterial::soil([0.24, 0.20, 0.15], 0.9)));
         }
@@ -595,6 +712,13 @@ impl Game for EarthLabGame {
             let b = &self.world.rigid.bodies[t.body];
             let id = *self.shapes.entry(format!("{:?}", b.shape)).or_insert_with(|| ctx.register_human_mesh(&shape_mesh(&b.shape)));
             draws.push(draw(id, Mat4::from_rotation_translation(b.rotation.as_quat(), b.position.as_vec3()), HumanMaterial::soil(t.color, 0.85)));
+        }
+        for (k, (body, worn)) in self.posts.iter().enumerate() {
+            let b = &self.world.rigid.bodies[*body];
+            ctx.replace_human_mesh(self.slots[k], worn_mesh(POST, worn));
+            let mut d = ground_draw(self.slots[k], self.time);
+            d.model = Mat4::from_rotation_translation(b.rotation.as_quat(), b.position.as_vec3());
+            draws.push(d);
         }
         for (k, c) in self.crates.iter_mut().enumerate() {
             let t = &self.fire.pieces[c.piece].timber;
@@ -631,7 +755,7 @@ impl Game for EarthLabGame {
                 rig.fire = [at.x, at.y, at.z, (sum * g.cell * g.cell * 0.35).min(3.0)];
             }
         }
-        let extent = [5.2, 1.5, 22.0, 22.0, 7.8][self.scene];
+        let extent = [5.2, 1.5, 22.0, 22.0, 7.8, 9.0][self.scene];
         ctx.set_human_light_rig(HumanLightRig { shadow_focus: self.focus, shadow_extent: extent, ..rig });
         if let Some(w) = self.castles.get(2).and_then(|g| g.water).filter(|w| *w > 0.002) {
             let mut m = HumanMeshData { vertices: Vec::new(), indices: Vec::new() };
@@ -662,6 +786,28 @@ impl Game for EarthLabGame {
             draws.push(draw(self.drops, Mat4::IDENTITY, HumanMaterial::debug_solid()));
         }
         let tongues = if self.scene == LAVA { self.fire.tongues(self.world.wind.as_ref()) } else { Vec::new() };
+        if self.scene == SANDSTORM {
+            let (g, blast) = (self.soil(), self.blast());
+            ctx.replace_human_mesh(self.streaks, sand_streaks(g, &self.drift, &blast, eye, look, self.time, if FINE { 14000 } else { 3500 }));
+            draws.push(draw(self.streaks, Mat4::IDENTITY, HumanMaterial::fire(self.time)));
+            // Fine dust that the grains knock loose hangs in the wind, thicker near the ground.
+            let much = f64::from(self.drift.at(g, -8.0, 0.0)) / 0.08;
+            self.smoke.puffs.clear();
+            for i in 0..if FINE { 90_u32 } else { 40 } {
+                let r = |k: u32| {
+                    let h = (i * 5 + k).wrapping_mul(374_761_393);
+                    let h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+                    f64::from((h ^ (h >> 16)) & 0xffff) / 65_536.0
+                };
+                let up = 2.6 * r(1) * r(1);
+                let size = 0.7 + 0.5 * up + 0.8 * r(2);
+                let speed = f64::from(blast.wind(up as f32 + 0.3));
+                let run = (r(3) + f64::from(self.time) * speed / 40.0).fract();
+                let at = blast.toward.as_dvec3() * ((run - 0.5) * 40.0) + DVec3::new(-f64::from(blast.toward.z), 0.0, f64::from(blast.toward.x)) * ((r(4) - 0.5) * 26.0) + DVec3::Y * (0.4 + up);
+                let fades = (1.0 - (2.0 * run - 1.0).powi(6)) * much;
+                self.smoke.puffs.push(Puff::still(at, size, Mix { dust: 1.1e-3 * size * size * fades, ..Default::default() }, r(0) as f32));
+            }
+        }
         let all = with_dust(&self.smoke, self.storm.as_ref(), eye, if FINE { 420 } else { 160 });
         if !tongues.is_empty() || !all.puffs.is_empty() {
             ctx.replace_human_mesh(self.puffs, fire_mesh(&tongues, &all, &self.fire.sparks, sun, eye, look));
@@ -675,7 +821,7 @@ impl Game for EarthLabGame {
 
 pub fn app_config() -> AppConfig {
     AppConfig {
-        title: "abGameEngine — Earth Lab (1-5: scene | Space: act | Q: rain | arrows: wind | W/S: clock)".to_string(),
+        title: "abGameEngine — Earth Lab (1-6: scene | Space: act | Q: rain | arrows: wind | W/S: clock)".to_string(),
         width: 1280,
         height: 720,
         clear_color: [0.45, 0.42, 0.38, 1.0],
@@ -730,6 +876,28 @@ mod tests {
         let g = game(STORM, 215);
         assert!(g.storm.as_ref().unwrap().sight(DVec3::Y * 2.0) < 300.0);
         game(DUNES, 30);
+    }
+
+    #[test]
+    fn a_sandstorm_buries_wears_and_blows_away() {
+        let mut g = game(SANDSTORM, 0);
+        let at = |g: &EarthLabGame, x: f32, z: f32| g.soil().height(x, z);
+        let light: Vec<usize> = g.things[6..].iter().map(|t| t.body).collect();
+        let start = g.world.rigid.bodies[light[3]].position;
+        (0..60 * 60).for_each(|_| g.simulate(1.0 / 60.0));
+        println!("{}", g.describe());
+        // A tail behind the large stone, higher than open sand.
+        println!("tail {:.2} m, open {:.2} m", at(&g, -2.3, -2.5), at(&g, -7.0, 5.0));
+        assert!(at(&g, -2.3, -2.5) > at(&g, -7.0, 5.0) + 0.08);
+        let gone = light.iter().filter(|b| g.world.rigid.bodies[**b].position.y < -500.0).count();
+        assert!(gone >= 3 && (g.world.rigid.bodies[light[3]].position - start).length() < 0.8, "{gone}");
+        let cut: Vec<f32> = g.posts.iter().map(|p| p.1.waist().0).collect();
+        assert!(cut[0] > cut[1] && cut[1] > 0.02 && cut[2] < 0.002, "{cut:?}");
+        g.raining = true;
+        (0..60 * 20).for_each(|_| g.simulate(1.0 / 60.0));
+        let (dry, wet) = (g.drift.at(g.soil(), 6.0, 0.0), g.soil().columns[g.soil().slot(-7.0, 0.0).unwrap()].wet);
+        println!("after rain {:.1} g/(m s) at {wet:.2} wet", dry * 1000.0);
+        assert!(dry < 0.03);
     }
 
     #[test]

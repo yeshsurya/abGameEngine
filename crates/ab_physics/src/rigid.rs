@@ -363,6 +363,14 @@ impl RigidBody {
         (d - self.core.radius, self.rotation * n)
     }
 
+    /// Least and greatest place of the body along a unit vector, m.
+    pub fn span(&self, way: DVec3) -> (f64, f64) {
+        let local = self.rotation.inverse() * way;
+        let middle = self.position.dot(way);
+        let (low, high) = self.core.hull.points.iter().map(|p| p.dot(local)).fold((f64::MAX, f64::MIN), |(a, b), v| (a.min(v), b.max(v)));
+        (middle + low - self.core.radius, middle + high + self.core.radius)
+    }
+
     fn placed(&self) -> Placed {
         let at = |p: &DVec3| self.position + self.rotation * *p;
         Placed {

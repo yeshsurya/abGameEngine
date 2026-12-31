@@ -89,6 +89,12 @@ fn fs_fire(in: FireOutput) -> @location(0) vec4<f32> {
     let seed = in.kind.z * 37.0;
     let x = (in.uv.x - 0.5) * 2.0;
     let y = in.uv.y;
+    if (in.kind.x > 2.5) {
+        // A grain of sand, drawn out along its way.
+        let soft = (1.0 - x * x) * smoothstep(0.0, 0.3, y) * (1.0 - smoothstep(0.7, 1.0, y)) * in.kind.y;
+        let day = (scene.ambient_sky.rgb + scene.ambient_ground.rgb) * 0.5 + scene.key_color.rgb * scene.key_color.w * 0.30;
+        return vec4<f32>(aces_filmic(day * in.smoke.rgb * max(scene.ambient_sky.w, 0.05)) * soft, soft);
+    }
     if (in.kind.x > 1.5) {
         // Spark.
         let soft = max(1.0 - x * x - (y * 2.0 - 1.0) * (y * 2.0 - 1.0), 0.0);

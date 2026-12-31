@@ -6,6 +6,7 @@
 //! - [`smoke`]: soot, tar and steam that rise, bend, mix and dim the light.
 //! - [`ground`]: soil that soaks, bears, slides, flows as mud and washes away.
 //! - [`dunes`]: wind that moves sand and raises dust; [`grains`]: loose sand, dry, damp and flooded.
+//! - [`blast`]: sand that streams low over the ground, pushes and wears what it hits.
 //! - [`lava`]: lava that flows, crusts over, glows and sets.
 //! - [`rigid`]: boxes, spheres, capsules and convex hulls that collide, stack, slide and roll.
 //! - [`metal`]: bars, tubes, frames and sheets that flex, stay bent and break.
@@ -25,6 +26,7 @@
 //! it is no substitute for engineering analysis.
 
 pub mod air;
+pub mod blast;
 pub mod dunes;
 pub mod fire;
 pub mod grains;
@@ -46,6 +48,7 @@ pub mod wing;
 pub mod wood;
 pub mod world;
 
+pub use blast::{Blast, Worn};
 pub use dunes::{Drift, DustStorm};
 pub use fire::Fire;
 pub use grains::Grains;
