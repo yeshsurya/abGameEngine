@@ -1,0 +1,24 @@
+//! Renders the demo offscreen to a PNG.
+//!
+//! `cargo run --release -p fire_lab --example capture_fire -- out.png [scene 1-3] [frames] [seconds to skip]
+//!  [yaw] [pitch] [distance]`
+
+#[cfg(any(target_arch = "wasm32", target_os = "android"))]
+fn main() {}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+fn main() {
+    use fire_lab::{app_config, FireLabGame};
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let real = |i: usize| args.get(i).and_then(|a| a.parse::<f32>().ok());
+    let scene = real(1).unwrap_or(1.0).max(1.0) as usize - 1;
+    let look = real(4).zip(real(5)).zip(real(6)).map(|((yaw, pitch), distance)| [yaw, pitch, distance]);
+    let mut game = FireLabGame::default().with_state(scene, real(3).unwrap_or(0.0) as u32, look);
+
+    let path = args.first().map_or("capture.png", String::as_str);
+    let config = app_config();
+    let rgba = ab_engine::platform::capture_frame(&config, &mut game, real(2).unwrap_or(30.0) as u32).expect("headless render failed");
+    image::save_buffer(path, &rgba, config.width, config.height, image::ColorType::Rgba8).expect("failed to write PNG");
+    println!("wrote {path}: {}", game.describe());
+}

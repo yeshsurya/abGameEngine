@@ -447,6 +447,14 @@ impl Lawn {
     /// is at a place, 0..1, for paths and below trees.
     #[allow(clippy::too_many_arguments)]
     pub fn draws(&self, eye: Vec3, ahead: Vec3, meadow: &Meadow, sward: &Sward, look: GrassLook, time: f32, bare: &dyn Fn(f32, f32) -> f32) -> Vec<HumanDrawCall> {
+        self.draws_on(eye, ahead, meadow, sward, look, time, bare, &|_, _| 0.0)
+    }
+
+    /// [`Self::draws`] on hills whose height at a place is `ground`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draws_on(&self, eye: Vec3, ahead: Vec3, meadow: &Meadow, sward: &Sward, look: GrassLook, time: f32, bare: &dyn Fn(f32, f32) -> f32, ground: &dyn Fn(f32, f32) -> f32) -> Vec<HumanDrawCall> {
+        // How far the eye is above the ground decides how fine grass has to be.
+        let eye = eye - Vec3::Y * ground(eye.x, eye.z);
         let mut out = Vec::new();
         let ahead = ahead.with_y(0.0).normalize_or_zero();
         let height = meadow.length;
@@ -477,7 +485,7 @@ impl Lawn {
             }
             out.push(HumanDrawCall {
                 mesh_id: mesh,
-                model: Mat4::from_translation(corner),
+                model: crate::wildfire::laid_on(corner, size, ground),
                 material: HumanMaterial::grass(tint(look.green), tint(look.dry), sward.greenness(), sward.leaves(), size, time),
                 bone_matrices: grid.to_vec(),
             });

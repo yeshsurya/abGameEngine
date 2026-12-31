@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use ab_math::{DVec3, Vec3};
 
+use crate::firewind::{Break, FireAir, Land, Plume};
 use crate::rigid::RigidBody;
 use crate::sky::AirMap;
 use crate::tunnel::AirFlow;
@@ -86,6 +87,12 @@ pub struct Wind {
     /// The air of a simulated sky, which then replaces the average wind at every height; see
     /// [`Self::follow_sky`].
     pub aloft: Option<Aloft>,
+    /// Hills. Heights in [`Self::at`] are then taken from the ground there.
+    pub land: Option<Arc<Land>>,
+    /// Walls that keep the wind off.
+    pub breaks: Vec<Break>,
+    /// Air that fires set in motion; see [`Self::burn`].
+    pub fires: FireAir,
     pub time: f64,
     /// How far the gust pattern has blown.
     carried: DVec3,
@@ -138,6 +145,9 @@ impl Wind {
             gustiness: 1.0,
             flow: None,
             aloft: None,
+            land: None,
+            breaks: Vec::new(),
+            fires: FireAir::default(),
             time: 0.0,
             carried: DVec3::ZERO,
             swirls,
@@ -220,8 +230,63 @@ impl Wind {
         mean + (ahead * gust.x * flat + across * gust.z * flat + DVec3::Y * gust.y * up) * strength
     }
 
-    /// Air velocity at a point, m/s.
+    /// Air velocity at a point, m/s, with hills, walls and the pull of fires, but without the hot air that rises over them.
     pub fn at(&self, p: DVec3) -> DVec3 {
+        if self.land.is_none() && self.breaks.is_empty() && self.fires.is_still() {
+            return self.around(p);
+        }
+        let q = self.above_ground(p);
+        let v = self.over_land(q);
+        if self.fires.is_still() { v } else { v + (self.fires.inflow(q, None) + self.fires.swirl(q)).as_dvec3() }
+    }
+
+    /// A point with its height taken from the ground below it.
+    pub fn above_ground(&self, p: DVec3) -> DVec3 {
+        self.land.as_ref().map_or(p, |l| p - DVec3::Y * f64::from(l.height(p.x as f32, p.z as f32)))
+    }
+
+    /// Wind without that of fires, by height above ground.
+    fn over_land(&self, q: DVec3) -> DVec3 {
+        let mut v = self.around(q);
+        let (x, z, up) = (q.x as f32, q.z as f32, q.y.max(0.0) as f32);
+        if let Some(l) = &self.land {
+            // Hills shape the lower air most.
+            let near = (1.0 - up / 80.0).clamp(0.0, 1.0);
+            let share = f64::from(1.0 + (l.share(x, z) - 1.0) * near);
+            (v.x, v.z) = (v.x * share, v.z * share);
+            let [a, b] = l.slope(x, z);
+            v.y += (v.x * f64::from(a) + v.z * f64::from(b)) * f64::from(near);
+        }
+        if !self.breaks.is_empty() {
+            let way = self.direction().as_vec3();
+            let share: f32 = self.breaks.iter().map(|b| b.share(x, z, up, way)).product();
+            (v.x, v.z) = (v.x * f64::from(share), v.z * f64::from(share));
+        }
+        v
+    }
+
+    /// Wind that drives a grass fire at a place on the ground, as if measured 10 m up: with hills, walls, and the pull of
+    /// all other fires. The measured speeds of grass fires already hold their own pull.
+    pub fn at_grass_fire(&self, p: DVec3, group: u32) -> DVec3 {
+        let q = self.above_ground(p).with_y(STATION);
+        let mut v = self.open(q);
+        let (x, z) = (q.x as f32, q.z as f32);
+        let way = self.direction().as_vec3();
+        let share = self.land.as_ref().map_or(1.0, |l| l.share(x, z)) * self.breaks.iter().map(|b| b.share(x, z, 1.0, way)).product::<f32>();
+        v *= f64::from(share);
+        v + self.fires.inflow(q.with_y(1.5), Some(group)).as_dvec3() * 1.5
+    }
+
+    /// Tells the wind what burns now, and lets fire whirls form and move.
+    pub fn burn(&mut self, dt: f64, plumes: Vec<Plume>) {
+        let mut fires = std::mem::take(&mut self.fires);
+        fires.plumes = plumes;
+        fires.step(dt as f32, &|p| self.over_land(p));
+        self.fires = fires;
+    }
+
+    /// Wind around obstacles in the simulated air, or over open ground.
+    fn around(&self, p: DVec3) -> DVec3 {
         let Some((inside, share)) = self.flow.as_ref().and_then(|f| f.at(p.as_vec3())) else {
             return self.open(p);
         };

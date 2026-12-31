@@ -3,6 +3,7 @@
 //! - [`material`]: measured properties of real metals.
 //! - [`wood`]: kinds of wood, and pieces that bend, snap, soak, dry and char.
 //! - [`fire`]: flames, embers and sparks on wood.
+//! - [`firewind`]: air that fires draw in, fire whirls and flying embers; hills and walls in the wind.
 //! - [`smoke`]: soot, tar and steam that rise, bend, mix and dim the light.
 //! - [`ground`]: soil that soaks, bears, slides, flows as mud and washes away.
 //! - [`dunes`]: wind that moves sand and raises dust; [`grains`]: loose sand, dry, damp and flooded.
@@ -29,6 +30,7 @@ pub mod air;
 pub mod blast;
 pub mod dunes;
 pub mod fire;
+pub mod firewind;
 pub mod grains;
 pub mod ground;
 pub mod lava;
@@ -51,6 +53,7 @@ pub mod world;
 pub use blast::{Blast, Worn};
 pub use dunes::{Drift, DustStorm};
 pub use fire::Fire;
+pub use firewind::{Break, Embers, FireAir, Land, Plume, Whirl};
 pub use grains::Grains;
 pub use ground::Ground;
 pub use lava::Lava;

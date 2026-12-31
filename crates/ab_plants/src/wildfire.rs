@@ -12,10 +12,16 @@
 //! Byram (1959); warmth above flames: Heskestad for trees, Van Wagner (1973) for grass. All but Heskestad from memory. How long
 //! grass and leaves burn and how heat gets to leaves are estimates.
 //!
-//! Limits: a small fire spreads as fast as a wide one, though real ones need some tens of meters to get to full
-//! speed; slopes and firebrands from trees are left out.
+//! Uphill it doubles its speed for each 10 degrees (McArthur); downhill it slows as CSIRO's Kataburn has it, to 0.57 at 20 degrees.
+//! Narrow fires are slower than wide ones, the more so in strong wind (Cheney & Gould 1995; numbers from memory). Fires pull each
+//! other in and throw embers through [`ab_physics::firewind`].
+//!
+//! Limits: small fires that spread slowly at first are only so with [`GrassFire::grows`].
+
+use std::sync::Arc;
 
 use ab_math::{DVec3, Vec3};
+use ab_physics::firewind::{Land, Plume};
 use ab_physics::fire::{plume_warmth, Flame};
 use ab_physics::smoke::{Mix, Source};
 use ab_physics::wood::{settled_moisture, Around, Timber};
@@ -58,6 +64,17 @@ fn stretch(wind: f32) -> f32 {
     if w < 5.0 { 1.0 } else { 1.1 * w.powf(0.464) }
 }
 
+/// Speed on a slope against that on level ground. `tilt` is the rise for each meter along the way of the fire.
+pub fn slope_speed(tilt: f32) -> f32 {
+    let c = (0.1 * tilt.atan().to_degrees().abs().min(20.0)).exp2();
+    if tilt >= 0.0 { c } else { c / (2.0 * c - 1.0) }
+}
+
+/// Speed of a head fire as wide as `wide` m, against that of a very wide one.
+pub fn narrow_speed(wide: f32, wind: f32) -> f32 {
+    (-(0.859 + 2.036 * wind) / wide.max(0.5)).exp()
+}
+
 /// Fire in a square field of grass.
 #[derive(Clone, Debug)]
 pub struct GrassFire {
@@ -78,12 +95,39 @@ pub struct GrassFire {
     pub time: f32,
     /// Speed of the front last step, m/s.
     front: Vec<f32>,
+    /// Whether narrow fires are slower than wide ones.
+    pub grows: bool,
+    land: Option<Arc<Land>>,
+    /// Fire that each spot belongs to, and with which other each fire has met.
+    fire: Vec<u32>,
+    met: Vec<u32>,
+    /// Width of each fire across the wind, m.
+    wide: Vec<f32>,
 }
 
 impl GrassFire {
     pub fn new(corner: [f32; 2], cell: f32, count: usize, fuel: f32, dead: f32, moisture: f32) -> Self {
         let n = count * count;
-        Self { corner, cell, count, lit: vec![f32::INFINITY; n], near: vec![0.0; n], ahead: vec![0.0; n], fuel, dead, moisture, time: 0.0, front: vec![0.0; n] }
+        Self { corner, cell, count, lit: vec![f32::INFINITY; n], near: vec![0.0; n], ahead: vec![0.0; n], fuel, dead, moisture, time: 0.0, front: vec![0.0; n], grows: false, land: None, fire: vec![0; n], met: Vec::new(), wide: Vec::new() }
+    }
+
+    /// Lays the field over hills.
+    pub fn on(mut self, land: Arc<Land>) -> Self {
+        self.land = Some(land);
+        self
+    }
+
+    /// Fire that a fire has become after it met others.
+    fn root(&self, mut fire: u32) -> u32 {
+        while self.met[fire as usize] != fire {
+            fire = self.met[fire as usize];
+        }
+        fire
+    }
+
+    /// Number of fires that have not met.
+    pub fn fires(&self) -> usize {
+        (0..self.met.len()).filter(|i| self.met[*i] == *i as u32).count()
     }
 
     fn slot(&self, x: f32, z: f32) -> Option<usize> {
@@ -94,7 +138,8 @@ impl GrassFire {
 
     fn place(&self, slot: usize) -> Vec3 {
         let (i, k) = (slot % self.count, slot / self.count);
-        Vec3::new(self.corner[0] + (i as f32 + 0.5) * self.cell, 0.0, self.corner[1] + (k as f32 + 0.5) * self.cell)
+        let (x, z) = (self.corner[0] + (i as f32 + 0.5) * self.cell, self.corner[1] + (k as f32 + 0.5) * self.cell);
+        Vec3::new(x, self.land.as_ref().map_or(0.0, |l| l.height(x, z)), z)
     }
 
     /// Sets grass on fire. Returns whether it caught: green or wet grass does not.
@@ -107,6 +152,14 @@ impl GrassFire {
             Some(i) if self.lit[i].is_infinite() => {
                 self.lit[i] = self.time;
                 self.front[i] = 0.05;
+                // Next to a fire it is part of that.
+                let (n, x, z) = (self.count as i32, (i % self.count) as i32, (i / self.count) as i32);
+                let near = (-1..=1).flat_map(|k| (-1..=1).map(move |j| (x + j, z + k))).filter(|(x, z)| *x >= 0 && *z >= 0 && *x < n && *z < n).map(|(x, z)| (x + z * n) as usize).find(|j| *j != i && self.lit[*j].is_finite());
+                self.fire[i] = near.map_or(self.met.len() as u32, |j| self.fire[j]);
+                if near.is_none() {
+                    self.met.push(self.met.len() as u32);
+                    self.wide.push(self.cell);
+                }
                 true
             }
             _ => false,
@@ -122,18 +175,35 @@ impl GrassFire {
 
     /// Lets time pass. Rain, mm per hour, ends it.
     pub fn step(&mut self, dt: f32, wind: &dyn Fn(Vec3) -> Vec3, rain: f32) {
+        self.step_in(dt, &|p, _| wind(p + Vec3::Y * 10.0), rain);
+    }
+
+    /// [`Self::step`] with wind by place on the ground and number of the fire there, as [`ab_physics::Wind::at_grass_fire`]
+    /// gives it.
+    pub fn step_in(&mut self, dt: f32, wind: &dyn Fn(Vec3, u32) -> Vec3, rain: f32) {
         self.time += dt;
         self.moisture = (self.moisture + rain * dt / 3600.0 * 0.6).min(0.6);
         let around: Vec<(i32, i32)> = (-2..=2).flat_map(|k| (-2..=2).map(move |i| (i, k))).filter(|(i, k)| (i % 2 != 0 || k % 2 != 0) && (*i, *k) != (0, 0)).collect();
         let n = self.count as i32;
         let mut near = std::mem::take(&mut self.near);
         let mut speed = vec![0.0_f32; near.len()];
+        let mut lights = vec![0_u32; near.len()];
+        let mut ends = vec![(f32::MAX, f32::MIN); self.met.len()];
         for s in 0..self.lit.len() {
             let t = self.time - self.lit[s];
             // Old ash lights nothing.
             if !(0.0..240.0).contains(&t) {
                 continue;
             }
+            // Fires that touch become one.
+            for (i, k) in [(1, 0), (0, 1), (1, 1), (-1, 1)] {
+                let (x, z) = (s as i32 % n + i, s as i32 / n + k);
+                if x >= 0 && x < n && z < n && self.lit[(x + z * n) as usize].is_finite() {
+                    let (a, b) = (self.root(self.fire[s]), self.root(self.fire[(x + z * n) as usize]));
+                    self.met[a.max(b) as usize] = a.min(b);
+                }
+            }
+            let own = self.root(self.fire[s]);
             let open: Vec<(i32, i32)> = around
                 .iter()
                 .copied()
@@ -145,19 +215,32 @@ impl GrassFire {
             if open.is_empty() {
                 continue;
             }
-            let v = wind(self.place(s) + Vec3::Y * 10.0).with_y(0.0);
+            let here = self.place(s);
+            let v = wind(here, own).with_y(0.0);
             let blows = v.length();
-            let head = grass_speed(blows, self.moisture, self.dead);
+            let mut head = grass_speed(blows, self.moisture, self.dead);
+            if t < GRASS_BURNS && blows > 0.1 {
+                let off = here.dot(Vec3::new(-v.z, 0.0, v.x) / blows);
+                let e = &mut ends[own as usize];
+                *e = (e.0.min(off), e.1.max(off));
+            }
+            if self.grows {
+                let creeps = grass_speed(0.0, self.moisture, self.dead);
+                head = creeps + (head - creeps) * narrow_speed(self.wide[own as usize], blows);
+            }
+            let tilt = self.land.as_ref().map_or([0.0; 2], |l| l.slope(here.x, here.z));
             let long = stretch(blows);
             let out = (1.0 - 1.0 / (long * long)).max(0.0).sqrt();
             for (i, k) in open {
                 let way = Vec3::new(i as f32, 0.0, k as f32);
                 let along = if blows > 0.1 { way.normalize().dot(v / blows) } else { 0.0 };
-                let run = head * (1.0 - out) / (1.0 - out * along);
+                let d = way.normalize();
+                let run = head * (1.0 - out) / (1.0 - out * along) * slope_speed(d.x * tilt[0] + d.z * tilt[1]);
                 let to = ((s as i32 % n + i) + (s as i32 / n + k) * n) as usize;
                 let share = run * (dt + self.ahead[s]) / (way.length() * self.cell);
                 if share > speed[to] {
                     speed[to] = share;
+                    lights[to] = own;
                     self.front[to] = run;
                 }
             }
@@ -168,7 +251,13 @@ impl GrassFire {
             if near[i] >= 1.0 && self.lit[i] == f32::INFINITY {
                 self.ahead[i] = ((near[i] - 1.0) / s * dt).min(dt);
                 self.lit[i] = self.time - self.ahead[i];
+                self.fire[i] = lights[i];
             }
+        }
+        for (w, (a, b)) in self.wide.iter_mut().zip(ends) {
+            // Gusts turn, so the width is evened out over some seconds.
+            let now = (b - a).max(0.0) + self.cell;
+            *w += (now - *w) * if b > a && now > *w { 1.0 } else { (dt / 10.0).min(1.0) };
         }
         self.near = near;
     }
@@ -195,6 +284,19 @@ impl GrassFire {
                 (self.place(i), 0.0775 * front.max(1.0).powf(0.46) * (0.35 + 0.65 * fades), HEAT as f32 * burns / GRASS_BURNS)
             })
         })
+    }
+
+    /// Flames gathered into patches as wide as `size` m, for [`ab_physics::Wind::burn`].
+    pub fn plumes(&self, size: f32) -> Vec<Plume> {
+        let mut all: std::collections::BTreeMap<(i32, i32, u32), (DVec3, f32, f32)> = Default::default();
+        let ground = self.cell * self.cell;
+        for (at, long, heat) in self.flames() {
+            let own = self.slot(at.x, at.z).map_or(0, |i| self.root(self.fire[i]));
+            let e = all.entry(((at.x / size).floor() as i32, (at.z / size).floor() as i32, own)).or_default();
+            let power = heat * ground;
+            *e = (e.0 + at.as_dvec3() * f64::from(power), e.1 + power, e.2 + long * power);
+        }
+        all.into_iter().map(|((_, _, group), (at, power, long))| Plume { at: at / f64::from(power), power, long: long / power, wide: (power / (HEAT as f32 * self.fuel * self.dead.max(0.3) / GRASS_BURNS)).sqrt().max(self.cell), group }).collect()
     }
 
     /// Where smoke rises now.
@@ -432,6 +534,90 @@ mod tests {
         assert!(calm.0 < 2.0 && windy.3 > 1.0);
         let mut wet = GrassFire::new([0.0; 2], 1.0, 10, 0.4, 0.95, 0.30);
         assert!(!wet.light(5.0, 5.0));
+    }
+
+    /// How far a fire on a field gets along `x` in some seconds, from a line `wide` m long across it.
+    fn reach(wide: f32, wind: f32, tilt: f32, seconds: f32) -> f32 {
+        let land = Arc::new(Land::new([-100.0, -100.0], 10.0, [31, 21], |x, _| tilt * x));
+        let mut f = GrassFire::new([-20.0, -60.0], 1.0, 130, 0.4, 0.95, 0.08).on(land);
+        f.grows = true;
+        let half = (wide / 2.0) as i32;
+        (-half..=half).for_each(|k| { f.light(0.5, k as f32); });
+        assert_eq!(f.fires(), 1);
+        while f.time < seconds {
+            f.step(0.5, &|_| Vec3::X * wind, 0.0);
+        }
+        (0..f.lit.len()).filter(|i| f.lit[*i].is_finite()).map(|i| f.place(i).x).fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn fire_climbs_hills_and_wide_fronts_run_faster() {
+        assert!((slope_speed(10_f32.to_radians().tan()) - 2.0).abs() < 1e-3 && (slope_speed(-20_f32.to_radians().tan()) - 4.0 / 7.0).abs() < 1e-3 && slope_speed(9.0) < 4.01);
+        let t = 10_f32.to_radians().tan();
+        let (flat, up, down) = (reach(60.0, 3.0, 0.0, 60.0), reach(60.0, 3.0, t, 60.0), reach(60.0, 3.0, -t, 60.0));
+        println!("flat {flat} m, 10 degrees up {up}, down {down}");
+        assert!((up / flat - 2.0).abs() < 0.2 && (down / flat - 0.667).abs() < 0.1);
+        let (narrow, wide) = (reach(6.0, 5.0, 0.0, 40.0), reach(100.0, 5.0, 0.0, 40.0));
+        let full = grass_speed(5.0, 0.08, 0.95) * 40.0;
+        println!("from a line of 6 m {narrow} m, of 100 m {wide}, at full speed {full:.0}");
+        assert!(narrow < 0.5 * wide && wide / full > 0.8 && wide / full < 1.05);
+    }
+
+    #[test]
+    fn a_wall_slows_the_fire_behind_it() {
+        let run = |walls: bool| {
+            let mut w = ab_physics::Wind::new(6.0, [1.0, 0.0], 0.03, 1);
+            w.gustiness = 0.0;
+            if walls {
+                w.breaks = vec![ab_physics::Break { from: [-2.0, -30.0], to: [-2.0, 30.0], tall: 3.0 }];
+            }
+            let mut f = GrassFire::new([-10.0, -40.0], 1.0, 80, 0.4, 0.95, 0.06);
+            (-10..=10).for_each(|k| { f.light(0.5, k as f32); });
+            while f.time < 25.0 {
+                f.step_in(0.25, &|p, g| w.at_grass_fire(p.as_dvec3(), g).as_vec3(), 0.0);
+            }
+            (0..f.lit.len()).filter(|i| f.lit[*i].is_finite()).map(|i| f.place(i).x).fold(0.0, f32::max)
+        };
+        let (open, behind) = (run(false), run(true));
+        println!("in 25 s: {open} m in the open, {behind} m behind a wall of 3 m");
+        assert!(behind < 0.6 * open);
+    }
+
+    #[test]
+    fn a_backfire_is_drawn_toward_the_main_fire() {
+        // A fire comes with the wind; another is lit ahead of it, as firefighters do.
+        let run = |pulls: bool, speed: f64| {
+            let mut w = ab_physics::Wind::new(speed, [1.0, 0.0], 0.03, 1);
+            w.gustiness = 0.0;
+            let mut f = GrassFire::new([-75.0, -60.0], 1.0, 120, 0.5, 0.95, 0.05);
+            (-50..50).for_each(|k| { f.light(-69.5, k as f32 + 0.5); });
+            let (mut fast, mut lit) = (0.0_f32, false);
+            let mut back = 0.0;
+            while f.time < 300.0 {
+                w.burn(0.25, if pulls { f.plumes(4.0) } else { Vec::new() });
+                f.step_in(0.25, &|p, g| w.at_grass_fire(p.as_dvec3(), g).as_vec3(), 0.0);
+                let head = (0..f.lit.len()).filter(|i| f.lit[*i].is_finite() && f.root(f.fire[*i]) == 0 && f.place(*i).z.abs() < 5.0).map(|i| f.place(i).x).fold(f32::MIN, f32::max);
+                if !lit && head > -25.0 {
+                    lit = true;
+                    (-50..50).for_each(|k| { f.light(0.5, k as f32 + 0.5); });
+                    assert_eq!(f.fires(), 2);
+                }
+                if lit {
+                    if f.fires() == 1 {
+                        break;
+                    }
+                    back = (0..f.lit.len()).filter(|i| f.lit[*i].is_finite() && f.root(f.fire[*i]) == 1 && f.place(*i).z.abs() < 5.0).map(|i| 0.5 - f.place(i).x).fold(0.0, f32::max);
+                    fast = fast.max(-w.fires.inflow(DVec3::new(0.0, 1.5, 0.0), Some(1)).x);
+                }
+            }
+            (back, fast)
+        };
+        for speed in [1.0, 2.0, 4.0] {
+            let (alone, pulled) = (run(false, speed), run(true, speed));
+            println!("wind {speed} m/s: the backfire gets {:.0} m toward the main fire, {:.0} m without its pull of up to {:.1} m/s", pulled.0, alone.0, pulled.1);
+            assert!(pulled.0 >= alone.0 && pulled.1 > 0.2);
+        }
+        assert!(run(true, 2.0).0 > run(false, 2.0).0);
     }
 
     fn crown(species: Species, years: u16, moisture: f32) -> (TreeFire, usize, f32, f32) {

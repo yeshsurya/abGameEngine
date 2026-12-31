@@ -127,6 +127,7 @@ An interconnected planetary physics layer spanning `ab_physics`, `ab_math`, `ab_
 - **Photosynthesis (`leaf`) & Sugar Economy (`life`)** — Farquhar-von Caemmerer-Berry Rubisco/light-limited assimilation, stomatal water-carbon trade-offs, sun/shade canopy layers, internal sugar storage, respiration, bud dormancy, spring blooming, frost damage, and starvation.
 - **Emergent `Tree` Growth** — Year-by-year branching where buds compete for light (after Palubicki et al.). **Oak**, **birch**, and **spruce** emerge organically with no hand-authored silhouettes, lean toward sunlight, and record dry years in their growth rings.
 - **Dynamic `Sway` & Fracture** — Up to 60 coupled wooden limbs flexing together in wind gusts and snapping cleanly where bending stress exceeds wood strength. Leaves, snow, and gravity weigh limbs down.
+- **Fire & wind (`FireAir`, `Embers`, `Land`, `Break`)** — Fires draw air in and pull each other closer, wind up fire whirls where the air turns, and throw embers that light new fires beyond roads; fire runs faster uphill and slower behind walls, and wide fronts outrun narrow ones.
 - **Wildfire (`GrassFire`, `TreeFire`)** — Fire runs through dry grass at measured speeds and climbs dry crowns, while green ones mostly resist; limbs char and fall.
 - **Beam-Bending `Meadow` & `season`** — Grass blades deflect as thin elastic beams so gusts sweep across meadows in visible waves and rolling objects leave pressed trails; light, warmth, rain, and soil moisture drive growth, drought, recovery, autumn color, and leaf fall.
 
@@ -138,7 +139,7 @@ An interconnected planetary physics layer spanning `ab_physics`, `ab_math`, `ab_
 
 ## Interactive Labs
 
-Explore all **14 playable sandboxes** included in the workspace:
+Explore all **15 playable sandboxes** included in the workspace:
 
 | Lab | Showcase Highlights | Key Controls | Launch Command |
 | :--- | :--- | :--- | :--- |
@@ -154,6 +155,7 @@ Explore all **14 playable sandboxes** included in the workspace:
 | **`wood_lab`** | Five woods loaded until they break, soaking & sinking pond, campfire, grass fire reaching two trees, snow-laden limbs | `1`–`5` scene · `Space` act · `Q` wet/rain · `E` green sticks · `Up`/`Down` wind · `W`/`S` time · `R` restart | `cargo run -p ab_cli -- run --game wood_lab --release` |
 | **`mud_lab`** | Four soils in the rain, wheels & ruts, a hillside that slides onto crates, a stream that digs its bed, heaps of thin & thick mud | `1`–`5` scene · `Space` act · `Q` rain · `W`/`S` clock · `R` restart | `cargo run -p ab_cli -- run --game mud_lab --release` |
 | **`earth_lab`** | Stones in thin & thick mud, three sandcastles, walking dunes, a dust storm with rain, lava onto crates & into a pond, a sandstorm with stones, posts, a wall & cartons | `1`–`6` scene · `Space` act · `Q` rain · `Up`/`Down` wind · `W`/`S` clock · `R` restart | `cargo run -p ab_cli -- run --game earth_lab --release` |
+| **`fire_lab`** | Grass fire that meets a bare strip, a hill & a wall; a backfire drawn to the main fire; a fire whirl behind a wall | `1`–`3` scene · `Space` act · `E` twist the air · `Q` rain · `Up`/`Down` wind · `R` restart | `cargo run -p ab_cli -- run --game fire_lab --release` |
 | **`particle_lab`** | 3-level sandbox: Ballistic emitters, XPBD cloth/soft-body/granular, SPH fluid | `1`–`3` or `Tab` level · `Space` burst/splash | `cargo run -p ab_cli -- run --game particle_lab --release` |
 | **`hello_3d`** | Cross-platform 3D starter scene (orbit camera, scene hierarchy, lit meshes) | Drag orbit · Scroll zoom · `WASD` nudge · `Space` spin | `cargo run -p ab_cli -- run --game hello_3d` |
 
@@ -219,7 +221,7 @@ flowchart TB
 | `crates/ab_assets` | Unified `AssetSource`, PNG/JPEG decoding, and glTF 2.0 (`.glb`) loader with tangents, skinning weights, skeletons, animations, and morph targets |
 | `crates/ab_animation` | 64-bone GPU skinning palette, SLERP clip blending, Two-Bone IK, look-at, FACS rig, 52-joint `Humanoid`, `WalkCycle`, `BodyComposition`, 104-unit `Musculature`, 17-body `Ragdoll`, and facial proportion tools |
 | `crates/ab_particles` | Multi-level 3D particles: `BallisticSystem`, `PbdSystem` (3D spatial hash granular + XPBD cloth/ropes/soft-bodies), and `SphFluidSystem` |
-| `crates/ab_physics` | `RigidWorld`, `MetalFrame`, alloy `material` library, `Wood`/`Timber`, `Fire`, `Smoke`, `Ground`, `Grains`, `Drift`, `DustStorm`, `Blast`, `Lava`, APIC `Water`, `Sea`, `Sky`, `Wind`, `AirFlow`, `Region`, `sun`, `Lightning`, `Wing`, and unified `PhysicsWorld` |
+| `crates/ab_physics` | `RigidWorld`, `MetalFrame`, alloy `material` library, `Wood`/`Timber`, `Fire`, `FireAir`, `Embers`, `Smoke`, `Ground`, `Grains`, `Drift`, `DustStorm`, `Blast`, `Lava`, APIC `Water`, `Sea`, `Sky`, `Wind`, `AirFlow`, `Region`, `sun`, `Lightning`, `Wing`, and unified `PhysicsWorld` |
 | `crates/ab_plants` | `leaf` photosynthesis, `life` sugar economy, `Tree` growth, `Sway` limb mechanics, `Meadow` grass beams, `season` phenology, and `wildfire` |
 | `crates/ab_render` | `wgpu` 3D renderer: instanced lit pipeline, Human PBR (GGX, SSS LUT, pore normals, wet cornea, Marschner strand hair, 4× MSAA), and volumetric `sky` + clouds |
 | `crates/ab_platform` | Cross-platform window/app lifecycle and fixed-timestep game loop |
@@ -283,6 +285,7 @@ cargo run -p ab_cli -- run --game plant_lab --release
 cargo run -p ab_cli -- run --game wood_lab --release
 cargo run -p ab_cli -- run --game mud_lab --release
 cargo run -p ab_cli -- run --game earth_lab --release
+cargo run -p ab_cli -- run --game fire_lab --release
 ```
 
 ### 3. Build for WebAssembly & Android
@@ -309,6 +312,7 @@ Every simulation module is built against published literature and verified with 
 - **Human Anatomy, Muscles & Proportions** (`humanoid.rs`, `composition.rs`, `muscle.rs`, `ragdoll.rs`, `proportions.rs`) — Measurements cite published studies at the top of each file. Muscle parameters and attachment paths in `crates/ab_animation/src/muscle_data.rs` are adapted from two [OpenSim](https://github.com/opensim-org/opensim-models) models, *Gait2392* (Delp, Loan, Hoy, Zajac, Topp, Rosen, Thelen, Anderson, Seth) and *Arm26* (Reinbolt, Seth, Habib, Hamner, after Holzbaur, Murray & Delp), licensed under [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/). *Retain this attribution when shipping games using these muscle definitions.*
 - **Metallurgy** (`material.rs`) — Measured Johnson-Cook strength and fracture data for mild steel, 4340 alloy steel, 2024 aluminum, copper, and gray cast iron.
 - **Wood & Fire** (`wood.rs`, `fire.rs`, `wildfire.rs`) — Strength, shrinkage, air-dry moisture, and conductivity from the *Wood Handbook* (US Forest Service); charring and ignition from Bartlett, Hadden & Bisby (2019) and Eurocode 5; flame height after Heskestad (1983) and lean after Putnam (1965); grass fire after Cheney, Gould & Catchpole (1998). Tested against standard beam loads and deflections, Mikkola's charring rates, and board drying times.
+- **Fire & Wind** (`firewind.rs`, `wildfire.rs`) — Inflow after Heskestad; slope after McArthur and CSIRO's Kataburn; width of the front after Cheney & Gould (1995), numbers from memory; embers that light litter after CSIRO's spotfire tests; whirls after the wind and flame-height findings of Kuwana et al. (2008) and Lei et al. (2011, 2012). Each is tested.
 - **Smoke** (`smoke.rs`) — Light lost to soot after Mulholland & Croarkin (2000), to tar after Ou & Seader (1978), and what tar absorbs after Radney et al. (2017); soot from NIST TN 2314; smoke of whole fires from Andreae (2019); rise after Briggs (1969, 1984); sight after Jin. Tested against Briggs' rise and levelling height, Heskestad's plume warmth, and Andreae's smoke for each kg of wood.
 - **Ground & Mud** (`ground.rs`) — Soaking after Green & Ampt with soil values of Rawls et al. (1983); strength of wet fine soil after Wroth & Wood (1978); bearing after Terzaghi and Meyerhof; mud stiffness after O'Brien & Julien (1988); flow after Bates et al. (2010) and O'Brien et al. (1993); settling after Ferguson & Church (2004). Tested against a textbook soaking example, Manning's formula, and the resting shape and slope of yield-stress mud.
 - **Sand, Dust & Lava** (`grains.rs`, `dunes.rs`, `lava.rs`) — Column runout of Lube et al. (2004); hopping sand after Bagnold (1941) and Kok et al. (2012); storm fronts as density currents; dust brightness from Ryder et al. (2013); height of streaming sand after Martin & Kok (2017), wear after Sharp (1964), piles around things after Poppema et al. (2021); stones in mud after Beris et al. (1985); lava stiffness from Kilauea 2018 and Mauna Loa 2022 measurements, crust growth of Hon et al. (1994), speed after Jeffreys (1925). Each is tested.
@@ -329,6 +333,7 @@ Every simulation module is built against published literature and verified with 
 - **Wind** — Moving bodies do not disturb `AirFlow`; slanted-plate pressure, tumbling-sheet torque, and polyhedral sphere drag are estimates.
 - **Gravity & Locomotion** — Walking gait does not yet adapt to non-Earth gravities.
 - **Wood & Fire** — Boards do not cup, split, or rot; fires cast no shadows; dry pine ignites faster than in most tests; apple wood, green balsa, soaking speeds, flame feedback, draft between logs, sparks, and how leaves take up heat are estimates.
+- **Fire & Wind** — Turning that a whirl needs, how fast it winds up and how much taller its flames get, embers thrown per MJ and how long they burn, calm behind walls, and wind over hills are estimates; whirls do not make fuel burn faster; inflow is a formula, not simulated air; ember tests were made on leaf litter, not grass.
 - **Smoke** — Puffs do not push each other, so rooms do not fill layer by layer; tar does not age; ground shadows of smoke are left out while simulated clouds are shown; soot brightness, blueness of tar, droplet size, and smoke of glowing char are estimates.
 - **Ground & Mud** — Flow has no momentum of its own, so fast mud does not run up slopes as far as it should; soil has no layers, roots, swelling, or cracks; dry soil does not pack under load; molding limits, cohesion, and wear of the four soils are typical values, not one measured soil.
 - **Sand, Dust & Lava** — Grains are balls that do not roll, each standing for a clump, with friction fitted to column tests; damp shapes start at rest if soil strength says they stand; wind over dunes is a simple speed-up with still air behind crests; lava has no gas, fountains, or tubes, and does not melt the ground; storm dust load, crust tearing, speed of flying grains, wear per joule, and length of sand tails are estimates; wear only shows on `Worn` posts, whose shape for collisions stays; streaks stand for far more and smaller grains.
