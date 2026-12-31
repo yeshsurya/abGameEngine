@@ -4,11 +4,10 @@
 //! over small substeps, following Erin Catto's "Solver2D" (soft step). Everything is `f64`.
 
 use crate::air::Skin;
-use ab_math::{DMat3, DQuat, DVec3};
+use ab_math::{Gravity, DMat3, DQuat, DVec3};
 
 use crate::material::Metal;
 
-pub const GRAVITY: DVec3 = DVec3::new(0.0, -9.81, 0.0);
 /// Contacts are prepared this far ahead of touching.
 const MARGIN: f64 = 0.01;
 /// Slower impacts do not bounce, m/s.
@@ -262,6 +261,11 @@ impl RigidBody {
         self.inv_mass /= change;
         self.inv_inertia = self.inv_inertia * (1.0 / change);
         self
+    }
+
+    /// Mass that pulls others, kg; fixed bodies pull as if they were free.
+    fn pulling(&self) -> f64 {
+        if self.is_fixed() { self.volume * self.metal.density } else { self.mass }
     }
 
     /// Volume of the outer shape, m^3.
@@ -535,7 +539,15 @@ pub struct RigidWorld {
     pub floor: bool,
     /// Friction against the floor (estimate for steel on concrete).
     pub floor_friction: f64,
-    pub gravity: DVec3,
+    /// The one gravity of the scene; [`crate::PhysicsWorld`] passes it on to metal and water.
+    pub gravity: Gravity,
+    /// Pull between bodies: Newton's constant is `world_gravity::NEWTON`, but only far larger
+    /// numbers do anything between things of everyday size. 0 is off.
+    pub attraction: f64,
+    /// Gravity that sleeping bodies fell asleep in.
+    felt: Gravity,
+    /// Length of the last step, s.
+    last: f64,
     impacts: Vec<Impact>,
     manifolds: Vec<Manifold>,
     age: usize,
@@ -547,7 +559,10 @@ impl Default for RigidWorld {
             bodies: Vec::new(),
             floor: true,
             floor_friction: 0.5,
-            gravity: GRAVITY,
+            gravity: Gravity::EARTH,
+            attraction: 0.0,
+            felt: Gravity::EARTH,
+            last: 0.0,
             impacts: Vec::new(),
             manifolds: Vec::new(),
             age: 0,
@@ -582,12 +597,73 @@ impl RigidWorld {
         }
     }
 
+    /// Weight of a body where it is, N. Zero for fixed bodies, which nothing pulls.
+    pub fn weight(&self, body: usize) -> f64 {
+        let b = &self.bodies[body];
+        if b.is_fixed() { 0.0 } else { b.mass * self.gravity.at(b.position).length() }
+    }
+
+    /// Everything that touches a body, as the push it gets from each, N.
+    fn pushes(&self, body: usize) -> impl Iterator<Item = DVec3> + '_ {
+        let rate = if self.last > 0.0 { 1.0 / self.last } else { 0.0 };
+        self.manifolds.iter().filter(move |m| m.a == body || m.b == body).map(move |m| {
+            let sum = m.points.iter().fold(DVec3::ZERO, |s, p| s + m.normal * p.normal_impulse + p.friction_impulse);
+            sum * if m.a == body { rate } else { -rate }
+        })
+    }
+
+    /// What rests on a body, N: the reading of a scale. Only the push along gravity counts, and
+    /// only from bodies that press it down. A blow shows for a moment as a far higher number.
+    pub fn load_on(&self, body: usize) -> f64 {
+        let down = self.gravity.at(self.bodies[body].position).normalize_or_zero();
+        self.pushes(body).map(|f| f.dot(down).max(0.0)).sum()
+    }
+
+    /// How heavy a body feels to itself, N: what holds it up against gravity. Zero in free fall.
+    pub fn felt_weight(&self, body: usize) -> f64 {
+        let down = self.gravity.at(self.bodies[body].position).normalize_or_zero();
+        -self.pushes(body).map(|f| f.dot(down).min(0.0)).sum::<f64>()
+    }
+
+    /// Wakes everything when gravity changed.
+    fn feel_gravity(&mut self) {
+        if self.gravity != self.felt {
+            self.felt = self.gravity.clone();
+            self.bodies.iter_mut().for_each(RigidBody::wake);
+        }
+    }
+
+    /// Bodies pull each other with a force that falls with the square of the distance.
+    fn attract(&mut self, h: f64) {
+        for i in 0..self.bodies.len() {
+            for j in 0..i {
+                let arm = self.bodies[j].position - self.bodies[i].position;
+                // Inside each other the pull must not grow without end.
+                let r = arm.length().max(0.5 * (self.bodies[i].reach + self.bodies[j].reach));
+                let pull = arm * (self.attraction * h / (r * r * r));
+                let (a, b) = (self.bodies[i].pulling(), self.bodies[j].pulling());
+                if !self.bodies[i].is_fixed() {
+                    self.bodies[i].velocity += pull * b;
+                }
+                if !self.bodies[j].is_fixed() {
+                    self.bodies[j].velocity -= pull * a;
+                }
+            }
+        }
+    }
+
     pub(crate) fn substep(&mut self, h: f64) {
+        self.last = h;
+        self.feel_gravity();
+        if self.attraction > 0.0 {
+            self.attract(h);
+        }
+        let gravity = &self.gravity;
         for b in &mut self.bodies {
             if b.is_fixed() || b.asleep {
                 continue;
             }
-            b.velocity += self.gravity * h;
+            b.velocity += gravity.at(b.position) * h;
             // Gyroscopic torque; it may turn a spin but never speed it up.
             let w = b.rotation.inverse() * b.spin;
             let momentum = b.inv_inertia.inverse() * w;
@@ -635,7 +711,15 @@ impl RigidWorld {
         }
         self.solve(&mut motions, h, false);
         self.bounce(&mut motions);
-        for (b, m) in self.bodies.iter_mut().zip(&motions) {
+        // Where gravity differs from place to place, only things that lie on something may sleep.
+        let floats = self.attraction > 0.0 || !self.gravity.planets.is_empty();
+        let mut held = vec![!floats; self.bodies.len() + 1];
+        if floats {
+            for m in self.manifolds.iter().filter(|m| m.points.iter().any(|p| p.normal_impulse > 0.0)) {
+                (held[m.a], held[m.b]) = (true, true);
+            }
+        }
+        for ((b, m), held) in self.bodies.iter_mut().zip(&motions).zip(held) {
             if b.asleep {
                 continue;
             }
@@ -643,7 +727,7 @@ impl RigidWorld {
             if b.is_fixed() {
                 continue;
             }
-            let slow = m.v.length() < REST_SPEED && m.w.length() * b.reach < REST_SPEED;
+            let slow = held && m.v.length() < REST_SPEED && m.w.length() * b.reach < REST_SPEED;
             b.resting = if slow { b.resting + h } else { 0.0 };
             if b.resting > 0.5 {
                 b.asleep = true;

@@ -12,13 +12,12 @@
 //! origin. Standing balance shifts the point where the feet push, as people do about their ankles
 //! and hips; it does not step, so a hard enough push knocks the body over.
 
-use ab_math::{DQuat, DVec3, Mat4, Quat, Vec3};
+use ab_math::{DQuat, DVec3, Gravity, Mat4, Quat, Vec3};
 
 use crate::humanoid::{HumanBone, Humanoid, JointLimits, Side, BODY_JOINTS};
 use crate::muscle::{Musculature, TorqueRequest};
 use crate::skeleton::Pose;
 
-const GRAVITY: DVec3 = DVec3::new(0.0, -9.81, 0.0);
 const SUBSTEP: f64 = 1.0 / 1200.0;
 /// Substeps between two decisions of the controller.
 const CONTROL_EVERY: usize = 4;
@@ -143,6 +142,9 @@ pub enum Drive {
 pub struct Ragdoll {
     pub muscles: Musculature,
     pub drive: Drive,
+    /// Even pull on the whole body; take it from the scene with `Gravity::at`. Balance expects it
+    /// to point down.
+    pub gravity: DVec3,
     bodies: Vec<Body>,
     links: Vec<Link>,
     /// Pairs of bodies that can touch, and the overlap they have when standing at rest.
@@ -179,6 +181,11 @@ fn log(q: DQuat) -> DVec3 {
 }
 
 impl Ragdoll {
+    /// N.
+    pub fn weight(&self) -> f64 {
+        self.mass * self.gravity.length()
+    }
+
     /// Builds the body standing in its rest pose.
     pub fn new(body: &Humanoid) -> Self {
         use HumanBone::*;
@@ -333,6 +340,7 @@ impl Ragdoll {
 
         let muscles = Musculature::new(body);
         let mut out = Self {
+            gravity: Gravity::EARTH.even,
             excitations: vec![0.0; muscles.muscles.len()],
             muscles,
             drive: Drive::Balance,
@@ -583,7 +591,7 @@ impl Ragdoll {
         for (b, torque) in self.bodies.iter_mut().zip(&torques) {
             (b.prev_x, b.prev_q) = (b.x, b.q);
             if b.inv_mass > 0.0 {
-                b.v += GRAVITY * h;
+                b.v += self.gravity * h;
                 let local = b.q.inverse() * b.w;
                 let spin = b.q * (local / b.inv_inertia);
                 b.w += b.turn(*torque - b.w.cross(spin)) * h;
@@ -636,7 +644,7 @@ impl Ragdoll {
             return;
         }
         let supported = self.drive == Drive::Balance;
-        let grounded = self.foot_load.map(|f| supported && f > 0.05 * self.mass * 9.81);
+        let grounded = self.foot_load.map(|f| supported && f > 0.05 * self.weight());
         let push = self.ground_push(goal, grounded);
 
         let mut requests = Vec::new();
@@ -655,7 +663,7 @@ impl Ragdoll {
             for b in self.below(l.child) {
                 let b = &self.bodies[b];
                 let (arm, m) = (b.x - center, 1.0 / b.inv_mass);
-                hang += arm.cross(GRAVITY * m);
+                hang += arm.cross(self.gravity * m);
                 inertia += m * arm.length_squared() + b.inv_inertia.recip().max_element();
             }
             let mut torque = -hang;
@@ -739,7 +747,7 @@ impl Ragdoll {
         // Accelerations that return the center of mass, then the ground point that causes them.
         let mut pull = (wanted - com) * 14.0 - velocity * 6.0;
         pull.y = 0.0;
-        let mut point = com - pull * (height / 9.81);
+        let mut point = com - pull * (height / self.gravity.length().max(0.1));
         point.y = base.y;
         // Loads split by how close the point is to each foot.
         let mut share = [0.0; 2];
@@ -751,7 +759,7 @@ impl Ragdoll {
             share[usize::from(grounded[1])] = 1.0;
         }
         let lift = ((goal.height - height) * 60.0 - velocity.y * 12.0).clamp(-6.0, 8.0);
-        let up = self.mass * (9.81 + lift);
+        let up = self.mass * (self.gravity.length() + lift);
         let root = &self.bodies[0];
         let righting = log(goal.root.1 * root.q.inverse()) * self.mass * 9.0 - root.w * self.mass * 1.0;
         let mut out = [(DVec3::ZERO, DVec3::ZERO, DVec3::ZERO); 2];

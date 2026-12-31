@@ -11,12 +11,12 @@
 //! The sea pushes floating bodies, but bodies do not disturb the sea: no wakes. Use
 //! [`crate::Water`] for that. Drag is an estimate for blunt shapes.
 
+use ab_math::gravity::world_gravity::EARTH;
 use ab_math::DVec3;
 
 use crate::rigid::RigidBody;
 use crate::water::DENSITY;
 
-const G: f64 = 9.81;
 /// Drag coefficient of a blunt body (estimate).
 const DRAG: f64 = 1.0;
 /// Energy a bobbing body loses by making waves, 1/s of the water it displaces (estimate).
@@ -37,9 +37,9 @@ impl Wave {
         self.number[0].hypot(self.number[1])
     }
 
-    /// Angular frequency in deep water, rad/s.
-    pub fn frequency(&self) -> f64 {
-        (G * self.size()).sqrt()
+    /// Angular frequency in deep water, rad/s, for a gravity in m/s^2.
+    pub fn frequency(&self, gravity: f64) -> f64 {
+        (gravity * self.size()).sqrt()
     }
 }
 
@@ -51,6 +51,8 @@ pub struct Sea {
     pub time: f64,
     /// How far water moves sideways compared to a real wave, 0..1. Lower is smoother.
     pub choppiness: f64,
+    /// m/s^2; change it with [`Self::set_gravity`].
+    gravity: f64,
     /// Surface around each body: heights, slopes and water velocity on a 3 by 3 grid.
     patches: Vec<Option<[Spot; 9]>>,
     /// While the sea answers to a new wind: amplitude each wave is going to, and seconds left.
@@ -81,13 +83,19 @@ impl Spot {
 
 impl Sea {
     pub fn calm(level: f64) -> Self {
-        Self { waves: Vec::new(), level, time: 0.0, choppiness: 0.8, patches: Vec::new(), change: None }
+        Self { waves: Vec::new(), level, time: 0.0, choppiness: 0.8, gravity: EARTH, patches: Vec::new(), change: None }
     }
 
     /// Fully developed sea for a wind in m/s blowing toward `(x, z)`, made of `count` waves.
     /// The same `seed` gives the same sea.
     pub fn from_wind(level: f64, wind: f64, toward: [f64; 2], count: usize, seed: u32) -> Self {
-        let mut sea = Self::calm(level);
+        Self::with_gravity(EARTH, level, wind, toward, count, seed)
+    }
+
+    /// [`Self::from_wind`] on another world. Weaker gravity gives higher, longer, slower waves.
+    pub fn with_gravity(gravity: f64, level: f64, wind: f64, toward: [f64; 2], count: usize, seed: u32) -> Self {
+        let g = gravity.max(0.01);
+        let mut sea = Self { gravity: g, ..Self::calm(level) };
         if wind <= 0.0 || count == 0 {
             return sea;
         }
@@ -100,15 +108,15 @@ impl Sea {
         };
         // Energy of all waves slower than w is a/(4b) g^2/w0^4 exp(-b (w0/w)^4). Inverting it
         // splits the sea into waves of equal energy, dense near the peak.
-        let (alpha, beta, w0) = (8.1e-3, 0.74, G / wind);
-        let total = alpha * G * G / (4.0 * beta * w0.powi(4));
+        let (alpha, beta, w0) = (8.1e-3, 0.74, g / wind);
+        let total = alpha * g * g / (4.0 * beta * w0.powi(4));
         let heading = toward[1].atan2(toward[0]);
         for i in 0..count {
             let share = (i as f64 + 0.3 + 0.4 * random()) / count as f64;
             let w = w0 * (-beta / share.ln()).powf(0.25);
             // Waves fan out around the wind, most of them within 45 degrees.
             let spread = (2.0 * random() - 1.0).clamp(-0.98, 0.98).asin() * 0.75;
-            let k = w * w / G;
+            let k = w * w / g;
             sea.waves.push(Wave {
                 number: [(heading + spread).cos() * k, (heading + spread).sin() * k],
                 amplitude: (2.0 * total / count as f64).sqrt(),
@@ -126,7 +134,7 @@ impl Sea {
             let mut keep = goals.iter().map(|g| *g > 0.0);
             self.waves.retain(|_| keep.next().unwrap_or(true));
         }
-        let new = Self::from_wind(self.level, wind, toward, count, seed);
+        let new = Self::with_gravity(self.gravity, self.level, wind, toward, count, seed);
         let mut goals = vec![0.0; self.waves.len()];
         for mut w in new.waves {
             goals.push(w.amplitude);
@@ -134,6 +142,20 @@ impl Sea {
             self.waves.push(w);
         }
         self.change = Some((goals, over.max(0.1)));
+    }
+
+    /// Changes how fast the present waves move. Their height stays until the next
+    /// [`Self::change_wind`].
+    pub fn set_gravity(&mut self, gravity: f64) {
+        let gravity = gravity.max(0.01);
+        if gravity == self.gravity {
+            return;
+        }
+        for w in &mut self.waves {
+            // Keeps each wave where it is now.
+            w.phase += (w.frequency(gravity) - w.frequency(self.gravity)) * self.time;
+        }
+        self.gravity = gravity;
     }
 
     fn settle(&mut self, h: f64) {
@@ -182,7 +204,7 @@ impl Sea {
                 continue;
             }
             let amplitude = w.amplitude * shown;
-            let frequency = w.frequency();
+            let frequency = w.frequency(self.gravity);
             let (sin, cos) = (kx * x + kz * z - frequency * self.time + w.phase).sin_cos();
             // Very steep waves would loop over themselves.
             let side = self.choppiness * amplitude / k;
@@ -230,14 +252,14 @@ impl Sea {
         }
         for (b, patch) in bodies.iter_mut().zip(&self.patches) {
             if let Some(patch) = patch {
-                float(b, patch, h);
+                float(b, patch, self.gravity, h);
             }
         }
     }
 }
 
 /// Buoyancy and drag on one body.
-fn float(b: &mut RigidBody, patch: &[Spot; 9], h: f64) {
+fn float(b: &mut RigidBody, patch: &[Spot; 9], g: f64, h: f64) {
     let r = b.reach();
     let count = b.samples().len() as f64;
     let part = b.volume() / count;
@@ -258,7 +280,7 @@ fn float(b: &mut RigidBody, patch: &[Spot; 9], h: f64) {
         }
         wet += under / count;
         // Pressure rises at right angles to the surface.
-        let lift = spot.normal / spot.normal.y.max(0.3) * (DENSITY * G * part * under);
+        let lift = spot.normal / spot.normal.y.max(0.3) * (DENSITY * g * part * under);
         let slip = spot.velocity - b.velocity_at(p);
         let drag = slip * (0.5 * DENSITY * DRAG * area * slip.length() + WAVE_LOSS * DENSITY * part) * under;
         impulse += (lift + drag) * h;
@@ -271,7 +293,7 @@ fn float(b: &mut RigidBody, patch: &[Spot; 9], h: f64) {
     // displaced water).
     let added = 0.5 * DENSITY * b.volume() * wet;
     let slow = b.mass / (b.mass + added);
-    let gravity = DVec3::Y * (G * b.mass * h);
+    let gravity = DVec3::Y * (g * b.mass * h);
     let (dv, dw) = b.response((impulse - gravity) * slow + gravity, twist * slow);
     b.wake();
     b.velocity += dv;
@@ -293,8 +315,8 @@ mod tests {
             let want = 0.0214 * wind * wind;
             assert!((sea.significant_height() / want - 1.0).abs() < 0.03, "{} vs {want}", sea.significant_height());
             // Half of the energy lies near the spectral peak, 0.877 g / U.
-            let peak = 0.877 * G / wind;
-            let middle = sea.waves[32].frequency();
+            let peak = 0.877 * EARTH / wind;
+            let middle = sea.waves[32].frequency(EARTH);
             assert!((middle / peak - 1.0).abs() < 0.25, "{middle} vs {peak}");
         }
     }
@@ -364,7 +386,7 @@ mod tests {
         }
         let b = &world.rigid.bodies[0];
         let area = b.volume().powf(2.0 / 3.0);
-        let terminal = (2.0 * (b.mass - DENSITY * b.volume()) * G / (DENSITY * DRAG * area)).sqrt();
+        let terminal = (2.0 * (b.mass - DENSITY * b.volume()) * EARTH / (DENSITY * DRAG * area)).sqrt();
         assert!((-b.velocity.y / terminal - 1.0).abs() < 0.12, "{} vs {terminal}", b.velocity.y);
     }
 

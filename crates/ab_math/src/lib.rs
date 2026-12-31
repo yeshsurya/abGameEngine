@@ -1,5 +1,8 @@
 //! 3D math primitives, transforms, cameras, rays, and bounding volumes.
 
+pub mod gravity;
+
+pub use gravity::{Gravity, Planet, Zone};
 pub use glam::{DMat3, DQuat, DVec3, Mat3, Mat4, Quat, Vec2, Vec3, Vec4};
 
 /// 3D spatial transform (translation, rotation, scale).

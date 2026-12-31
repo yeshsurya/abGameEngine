@@ -23,7 +23,6 @@ use crate::wind::Wind;
 /// Air at 15 degrees Celsius: density, kg/m^3, and how easily momentum spreads in it, m^2/s.
 pub const DENSITY: f64 = 1.225;
 pub const VISCOSITY: f64 = 1.5e-5;
-const G: f64 = 9.81;
 
 /// Pressure on a face square to the wind and suction on the far side, of the wind's own pressure.
 const PRESS: f64 = 0.73;
@@ -215,14 +214,14 @@ pub fn push_of_air(body: &RigidBody, wind: DVec3, surface: f64) -> (DVec3, DVec3
 }
 
 /// Blows on one body for `h` seconds.
-pub(crate) fn blow(body: &mut RigidBody, wind: DVec3, surface: f64, h: f64) {
+pub(crate) fn blow(body: &mut RigidBody, wind: DVec3, surface: f64, gravity: DVec3, h: f64) {
     if body.is_fixed() {
         return;
     }
     let (force, twist) = push_of_air(body, wind, surface);
     if body.is_asleep() {
         // Friction holds things that lie still until the wind is strong enough.
-        if force.length() < 0.25 * body.mass * G {
+        if force.length() < 0.25 * body.mass * gravity.length() {
             return;
         }
         body.wake();
@@ -241,9 +240,9 @@ pub(crate) fn blow(body: &mut RigidBody, wind: DVec3, surface: f64, h: f64) {
     let turned = body.response(DVec3::ZERO, twist * h).1;
     let spin_grip = 2.0 * grip * size * size * h;
     let ease = 1.0 / (1.0 + body.response(DVec3::ZERO, body.spin.normalize_or(DVec3::X) * spin_grip).1.length());
-    let float = DVec3::Y * (DENSITY * G * body.volume() * h);
-    let weight = DVec3::Y * (body.mass * G * h);
-    let (v, _) = body.response((force * h) * slow_force + (float - weight) * slow + weight, DVec3::ZERO);
+    let float = gravity * (-DENSITY * body.volume() * h);
+    let weight = gravity * (body.mass * h);
+    let (v, _) = body.response((force * h) * slow_force + (float + weight) * slow - weight, DVec3::ZERO);
     body.velocity += v;
     body.spin += turned * slow * ease;
 }
@@ -386,7 +385,7 @@ mod tests {
         }
         let b = &world.rigid.bodies[0];
         // Lift against drag: v^2 = 8/3 r g (air - balloon) / (air Cd).
-        let want = (8.0 / 3.0 * 0.15 * G * (DENSITY - 0.6) / (DENSITY * 0.47)).sqrt();
+        let want = (8.0 / 3.0 * 0.15 * 9.81 * (DENSITY - 0.6) / (DENSITY * 0.47)).sqrt();
         assert!((b.velocity.y / want - 1.0).abs() < 0.1, "{} vs {want}", b.velocity);
         assert!(b.velocity.z > 3.5 && b.position.z > 10.0);
     }

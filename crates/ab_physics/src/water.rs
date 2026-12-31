@@ -132,6 +132,11 @@ impl Water {
         }
     }
 
+    pub(crate) fn middle(&self) -> DVec3 {
+        let (low, high) = self.bounds();
+        ((low + high) / 2.0).as_dvec3()
+    }
+
     pub fn bounds(&self) -> (Vec3, Vec3) {
         (self.min, self.min + Vec3::from_array(self.size.map(|n| n as f32)) * self.cell)
     }

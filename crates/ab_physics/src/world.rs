@@ -1,6 +1,7 @@
 //! Rigid bodies, deformable metal and water in one scene.
 
-use ab_math::DVec3;
+use ab_math::gravity::world_gravity::EARTH;
+use ab_math::{DVec3, Gravity};
 
 use crate::metal::MetalFrame;
 use crate::rigid::{RigidBody, RigidWorld};
@@ -19,6 +20,8 @@ pub struct PhysicsWorld {
     pub sea: Option<Sea>,
     /// Air that moves and slows things. Without it they move as in a vacuum.
     pub wind: Option<Wind>,
+    /// Gravity that was last passed on.
+    shared: Gravity,
     gusts: Gusts,
     pushes: Vec<Push>,
 }
@@ -61,9 +64,46 @@ impl PhysicsWorld {
         self.pushes.get(body).map_or(DVec3::ZERO, |p| p.force)
     }
 
+    /// Sets the gravity of everything: bodies, metal, tanks and the sea.
+    pub fn set_gravity(&mut self, gravity: impl Into<Gravity>) {
+        self.rigid.gravity = gravity.into();
+        self.share_gravity();
+    }
+
+    /// Passes gravity on to what still has that of the Earth or the one shared before.
+    fn share_gravity(&mut self) {
+        let now = &self.rigid.gravity;
+        if *now == Gravity::EARTH && self.shared == Gravity::EARTH {
+            return;
+        }
+        for frame in &mut self.frames {
+            if frame.gravity != *now && (frame.gravity == self.shared || frame.gravity == Gravity::EARTH) {
+                frame.gravity = now.clone();
+                frame.wake();
+            }
+        }
+        let old = self.shared.clone();
+        for water in &mut self.waters {
+            // Water in a tank falls one way; the middle of the tank decides.
+            let middle = water.middle();
+            let [here, before] = [now, &old].map(|g| g.at(middle).as_vec3());
+            if water.gravity == before || water.gravity == Gravity::EARTH.even.as_vec3() {
+                water.gravity = here;
+            }
+        }
+        if let Some(sea) = &mut self.sea {
+            sea.set_gravity(-now.at(DVec3::Y * sea.level).y);
+        }
+        if self.shared != *now {
+            self.shared = now.clone();
+        }
+    }
+
     /// Advances by `dt` seconds. Long frames slow the scene down instead of overloading it.
     pub fn step(&mut self, dt: f64) {
         let dt = dt.min(1.0 / 30.0);
+        self.share_gravity();
+        let gravity = self.rigid.gravity.clone();
         // Water moves in fewer, larger steps than solids.
         let parts = self.waters.iter().map(|w| w.steps_for(dt)).max().unwrap_or(1);
         let n = ((dt * RATE / parts as f64 - 1e-9).ceil().max(1.0)) as usize;
@@ -71,7 +111,7 @@ impl PhysicsWorld {
         let floor = self.rigid.floor.then_some(self.rigid.floor_friction);
         let part = dt / parts as f64;
         if !self.waters.is_empty() {
-            let falling = Push { other: (self.rigid.gravity, DVec3::ZERO), ..Default::default() };
+            let falling = Push { other: (self.rigid.gravity.even, DVec3::ZERO), ..Default::default() };
             self.pushes.resize(self.rigid.bodies.len(), falling);
         }
         if let Some(wind) = &mut self.wind {
@@ -103,7 +143,7 @@ impl PhysicsWorld {
                     for (i, b) in self.rigid.bodies.iter_mut().enumerate() {
                         let surface = self.sea.as_ref().and_then(|s| s.surface_near(i)).unwrap_or(DRY);
                         let surface = self.waters.iter().filter_map(|w| w.surface_near(b.position)).fold(surface, f64::max);
-                        blow(b, self.gusts.at[i], surface, h);
+                        blow(b, self.gusts.at[i], surface, gravity.at(b.position), h);
                     }
                 }
                 self.rigid.substep(h);
@@ -113,12 +153,12 @@ impl PhysicsWorld {
             }
             // What other things did to each body in this step is the best guess for the next. A blow
             // is over by then, so only gravity counts after one.
-            let most = 3.0 * self.rigid.gravity.length();
+            let most = 3.0 * EARTH;
             for ((b, push), (v, w)) in self.rigid.bodies.iter().zip(&mut self.pushes).zip(before) {
                 let (dv, dw) = b.response(push.force, push.twist);
                 let other = ((b.velocity - v) / part - dv, (b.spin - w) / part - dw);
                 let steady = other.0.length() < most && other.1.length() * b.reach() < most;
-                push.other = if steady { other } else { (self.rigid.gravity, DVec3::ZERO) };
+                push.other = if steady { other } else { (gravity.at(b.position), DVec3::ZERO) };
             }
         }
     }
@@ -133,7 +173,7 @@ impl PhysicsWorld {
             water.press_on(dt as f32, &self.rigid.bodies, &mut self.pushes);
         }
         for ((b, p), old) in self.rigid.bodies.iter_mut().zip(&self.pushes).zip(old) {
-            if b.is_asleep() && (p.force - old).length() > 0.05 * b.mass * self.rigid.gravity.length() {
+            if b.is_asleep() && (p.force - old).length() > 0.05 * b.mass * self.rigid.gravity.at(b.position).length() {
                 b.wake();
             }
         }

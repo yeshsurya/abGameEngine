@@ -20,6 +20,7 @@ A lightweight, cross-platform **3D code-first game engine** written in Rust (`wg
   - **Level 1 (`BallisticSystem`)**: Gravity, drag, wind/attractor/vortex fields, emitters, lifetime curves, and Plane/AABB/Sphere collisions with bounce & friction
   - **Level 2 (`PbdSystem`)**: 3D Spatial Hash particle-to-particle collisions (granular ball pits) + XPBD constraints (ropes, cloth, squishy 3D soft-bodies); `blow` lets cloth, ropes and hair catch the wind
   - **Level 3 (`SphFluidSystem`)**: Real-time 3D SPH fluid simulation (Poly6 density, Spiky pressure gradient, Viscosity Laplacian)
+- `Gravity` (in `ab_math`) — one gravity for a scene: presets for real worlds, planets that pull toward their center, and zones with a pull of their own. `PhysicsWorld::set_gravity` passes it to bodies, metal, tanks and the sea; particles, cloth and ragdolls take it through `gravity_field` and `gravity`. `RigidWorld::weight`, `load_on` and `felt_weight` read weights in newtons. `Sky` stays on Earth, and walking does not adapt to other worlds
 - `crates/ab_physics` — Rigid bodies, deformable metal, water, wind and weather:
   - `RigidWorld` — boxes, spheres, capsules and convex hulls with real densities that stack, slide, roll and bounce
   - `MetalFrame` — bars, tubes, I-beams, welded frames and sheets that flex, stay bent past the yield strength, harden, tear or shatter, conduct heat, expand, soften, glow and melt
@@ -47,6 +48,7 @@ A lightweight, cross-platform **3D code-first game engine** written in Rust (`wg
 - `games/water_lab` — Four water scenes: a dam breaking onto crates, a pool of floating and sinking things, a hose filling a tank, and a boat at sea under simulated clouds
 - `games/cloud_lab` — Four skies that make their own clouds: fair-weather cumulus, a thunderstorm, an overcast layer, and one cloud from start to end
 - `games/wind_lab` — Four windy scenes: things falling side by side, flags with a rope and a metal sign, a street that blocks and funnels the wind, and a boat below a storm that makes its own wind and waves
+- `games/gravity_lab` — Four scenes: one throw in five gravities, a scale that reads newtons, a small planet with moons, and masses that pull each other together
 - `templates/web` — Responsive WebAssembly HTML/CSS shell
 - `templates/android` — Android Studio Gradle template
 
@@ -81,6 +83,9 @@ cargo run -p ab_cli -- run --game cloud_lab --release
 # Run the wind lab (1-4 scene, Space act, arrows wind speed and direction, Q gusts, R restart)
 cargo run -p ab_cli -- run --game wind_lab --release
 
+# Run the gravity lab (1-4 scene, Space act, W world on the scale, R restart)
+cargo run -p ab_cli -- run --game gravity_lab --release
+
 # Render the showcase to a PNG without opening a window (args: file yaw pitch distance lighting)
 cargo run --release -p human_showcase --example capture -- shot.png 0.6 0.1 1.2 golden
 
@@ -101,5 +106,6 @@ Muscle parameters and attachment paths in `crates/ab_animation/src/muscle_data.r
 - Estimates, not measurements: drag and wave damping of bodies at sea, the color and murkiness of water, and the densities of the demo's objects
 - Clouds: rain from Kessler (1969) as coded for DCMIP 2016; saturation from Bolton (1980); cloud base from Lawrence (2005); air scattering from Bruneton & Neyret (2008). Tests compare with the rising bubbles of Bryan & Fritsch (2002), dry and cloudy, and with cloud cover, base and top of the BOMEX comparison (Siebesma et al. 2003)
 - Estimates in the sky: the overcast sounding, raindrop and snowflake sizes for drawing, light scattered many times, and detail finer than the grid, which is added only for looks
+- Gravity: surface values from NASA's planetary fact sheet. Tests compare falling times, a round orbit and floating depth with the formulas
 - Wind: roughness of land after Davenport and Wieringa; gust shares of IEC 61400-1 with von Karman's spectrum; drag coefficients from Hoerner and NASA; lift of spinning balls from Sawicki, Hubbard & Stronge. Tests compare with falling speeds of sports balls (Clanet 2015), the sheltered length behind a cube (Hearst et al. 2016) and the rhythm of swirls behind a square post
 - Estimates in the wind: how pressure on slanted plates and the turning of tumbling sheets depend on angle and spin, and drag of many-sided round bodies

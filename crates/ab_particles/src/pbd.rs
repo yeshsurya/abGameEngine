@@ -5,7 +5,7 @@
 //! squishy 3D soft-bodies.
 
 use ab_ecs::{DrawItem, Entity, Material, MeshId};
-use ab_math::{Mat4, Vec3};
+use ab_math::{Gravity, Mat4, Vec3};
 
 use crate::collider::{resolve_collider, Collider};
 use crate::forces::ForceField;
@@ -77,6 +77,8 @@ pub struct PbdSystem {
     pub colliders: Vec<Collider>,
     pub force_fields: Vec<ForceField>,
     pub gravity: Vec3,
+    /// Gravity that differs from place to place; when set, it replaces `gravity`.
+    pub gravity_field: Option<Gravity>,
     pub damping: f32,
     pub substeps: u32,
     pub constraint_iterations: u32,
@@ -104,6 +106,7 @@ impl PbdSystem {
             colliders: Vec::new(),
             force_fields: Vec::new(),
             gravity: Vec3::new(0.0, -9.81, 0.0),
+            gravity_field: None,
             damping: 0.12,
             substeps: 4,
             constraint_iterations: 4,
@@ -485,7 +488,7 @@ impl PbdSystem {
                     p.velocity = Vec3::ZERO;
                     continue;
                 }
-                let mut acc = self.gravity;
+                let mut acc = self.gravity_field.as_ref().map_or(self.gravity, |g| g.at(p.position.as_dvec3()).as_vec3());
                 for field in &self.force_fields {
                     acc += field.sample_acceleration(p.position, self.time);
                 }

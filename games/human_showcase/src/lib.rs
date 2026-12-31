@@ -204,7 +204,7 @@ impl HumanShowcaseGame {
     /// Builds the XPBD chains that carry the hair, in their styled rest shape.
     fn setup_hair_chains(&mut self) {
         self.hair_pbd = PbdSystem::new(0.16);
-        self.hair_pbd.gravity = Vec3::new(0.0, -4.6, 0.0);
+        self.hair_pbd.gravity = Vec3::new(0.0, -9.81, 0.0);
         self.hair_pbd.damping = 1.9;
         self.hair_pbd.substeps = 4;
         self.hair_pbd.constraint_iterations = 5;

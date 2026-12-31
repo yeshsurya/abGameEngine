@@ -16,11 +16,11 @@
 //! real cross-section; shear deformation is left out, so elements should be longer than they are
 //! thick; and two frames do not collide with each other.
 
-use ab_math::{DMat3, DQuat, DVec3};
+use ab_math::{DMat3, DQuat, DVec3, Gravity};
 
 use crate::wind::Wind;
 use crate::material::{Failure, Metal, ROOM_TEMPERATURE, WORK_TO_HEAT};
-use crate::rigid::{RigidBody, GRAVITY};
+use crate::rigid::RigidBody;
 
 const STEFAN_BOLTZMANN: f64 = 5.67e-8;
 /// Still air, W/(m^2 K), and an oxidized surface (estimates).
@@ -254,7 +254,8 @@ pub struct MetalFrame {
     pub elements: Vec<Element>,
     /// Corners of sheet panels, for drawing.
     pub panels: Vec<[usize; 4]>,
-    pub gravity: DVec3,
+    /// Follows the gravity of the scene unless it is set to something else.
+    pub gravity: Gravity,
     /// Runs heating and cooling faster than motion, so a bar need not take minutes to warm up.
     pub heat_speed: f64,
     breaks: Vec<Break>,
@@ -294,7 +295,7 @@ impl MetalFrame {
             nodes: Vec::new(),
             elements: Vec::new(),
             panels: Vec::new(),
-            gravity: GRAVITY,
+            gravity: Gravity::EARTH,
             heat_speed: 1.0,
             breaks: Vec::new(),
             calm: 0.0,
@@ -429,14 +430,19 @@ impl MetalFrame {
         self.nodes.iter().map(|n| n.mass).sum()
     }
 
-    /// Kinetic, elastic and height energy, J.
+    /// Weight where it is, N.
+    pub fn weight(&self) -> f64 {
+        self.nodes.iter().map(|n| n.mass * self.gravity.at(n.position).length()).sum()
+    }
+
+    /// Kinetic, elastic and height energy, J. Height counts in even gravity only.
     pub fn energy(&self) -> f64 {
         let moving: f64 = self
             .nodes
             .iter()
             .map(|n| {
                 0.5 * n.mass * n.velocity.length_squared() + 0.5 * n.inertia * n.spin.length_squared()
-                    - n.mass * self.gravity.dot(n.position)
+                    - n.mass * self.gravity.even.dot(n.position)
             })
             .sum();
         let stored: f64 = self
@@ -729,7 +735,7 @@ impl MetalFrame {
             }
         }
         // A breeze that a frame does not notice should not keep it awake.
-        let weight: f64 = self.nodes.iter().map(|n| n.mass).sum::<f64>() * self.gravity.length();
+        let weight = self.weight();
         let total: f64 = push.iter().map(|f| f.length()).sum();
         let felt = total > 0.02 * weight;
         for (n, f) in self.nodes.iter_mut().zip(push) {
@@ -928,7 +934,7 @@ impl MetalFrame {
             .zip(first.iter().zip(v))
             .map(|(n, (v0, v))| {
                 Six(
-                    (self.gravity * n.mass + n.force + n.wind - v.0 * (n.mass * AIR_DRAG)) * h - (v.0 - v0.0) * n.mass,
+                    (self.gravity.at(n.position) * n.mass + n.force + n.wind - v.0 * (n.mass * AIR_DRAG)) * h - (v.0 - v0.0) * n.mass,
                     v.1 * (-n.inertia * AIR_DRAG * h) - (v.1 - v0.1) * n.inertia,
                 )
             })
@@ -1306,7 +1312,7 @@ mod tests {
         let mut f = MetalFrame::new(metal);
         let nodes = f.add_bar(DVec3::ZERO, DVec3::X, 16, section, DVec3::Y);
         f.clamp(nodes[0]);
-        f.gravity = DVec3::ZERO;
+        f.gravity = Gravity::NONE;
         (f, nodes[16])
     }
 
@@ -1339,7 +1345,7 @@ mod tests {
             let mut f = MetalFrame::new(MILD_STEEL);
             let nodes = f.add_bar(DVec3::ZERO, DVec3::X, 8, Section::i_beam(0.05, 0.1, 0.004, 0.006), up);
             f.clamp(nodes[0]);
-            f.gravity = DVec3::ZERO;
+            f.gravity = Gravity::NONE;
             settle(&mut f, nodes[8], DVec3::Y * -500.0, 3.0);
             -f.nodes[nodes[8]].position.y
         };
@@ -1391,7 +1397,7 @@ mod tests {
             let mut f = MetalFrame::new(MILD_STEEL);
             let nodes = f.add_bar(DVec3::ZERO, DVec3::Y, 12, s, DVec3::X);
             f.clamp(nodes[0]);
-            f.gravity = DVec3::ZERO;
+            f.gravity = Gravity::NONE;
             // A slight sideways push starts it off.
             for i in 0..1200 {
                 let load = ratio * (i as f64 / 400.0).min(1.0);
@@ -1450,7 +1456,7 @@ mod tests {
                 }
             }
         }
-        f.gravity = DVec3::ZERO;
+        f.gravity = Gravity::NONE;
         let middle = nodes[n / 2 * (n + 2)];
         settle(&mut f, middle, DVec3::Y * -20.0, 3.0);
         let d = ALUMINUM.stiffness * t.powi(3) / (12.0 * (1.0 - ALUMINUM.poisson.powi(2)));
@@ -1484,7 +1490,7 @@ mod tests {
         let mut f = MetalFrame::new(COPPER);
         let nodes = f.add_bar(DVec3::ZERO, DVec3::X * 0.4, 8, Section::round(0.02), DVec3::Y);
         f.clamp(nodes[0]);
-        f.gravity = DVec3::ZERO;
+        f.gravity = Gravity::NONE;
         f.heat_speed = 100.0;
         for i in 0..900 {
             // Slowly enough that the metal is not shocked into yielding.

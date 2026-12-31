@@ -4,7 +4,7 @@
 //! lifetime size/color curves, and Plane/Box/Sphere/Container collisions with bounce & friction.
 
 use ab_ecs::{DrawItem, Entity, Material, MeshId};
-use ab_math::{Mat4, Quat, Vec3};
+use ab_math::{Gravity, Mat4, Quat, Vec3};
 
 use crate::collider::{resolve_collider, Collider};
 use crate::forces::ForceField;
@@ -113,6 +113,8 @@ pub struct BallisticSystem {
     pub colliders: Vec<Collider>,
     pub force_fields: Vec<ForceField>,
     pub gravity: Vec3,
+    /// Gravity that differs from place to place; when set, it replaces `gravity`.
+    pub gravity_field: Option<Gravity>,
     pub air_drag: f32,
     pub max_particles: usize,
     pub time: f32,
@@ -133,6 +135,7 @@ impl BallisticSystem {
             colliders: Vec::new(),
             force_fields: Vec::new(),
             gravity: Vec3::new(0.0, -9.81, 0.0),
+            gravity_field: None,
             air_drag: 0.15,
             max_particles,
             time: 0.0,
@@ -262,6 +265,7 @@ impl BallisticSystem {
         // 2. Integrate velocity, force fields, drag, and resolve environment collisions
         let drag_factor = (1.0 - self.air_drag * dt).clamp(0.0, 1.0);
         let gravity = self.gravity;
+        let varied = self.gravity_field.as_ref();
         let time = self.time;
         let colliders = &self.colliders;
         let fields = &self.force_fields;
@@ -275,7 +279,7 @@ impl BallisticSystem {
                 continue;
             }
 
-            let mut acc = gravity;
+            let mut acc = varied.map_or(gravity, |g| g.at(p.position.as_dvec3()).as_vec3());
             for field in fields {
                 acc += field.sample_acceleration(p.position, time);
             }
