@@ -6,6 +6,7 @@ use ab_ecs::{DrawItem, Scene};
 use ab_input::{InputState, KeyCode, PointerButton};
 use ab_math::{Camera3D, Vec2};
 use ab_render::pbr_human::{HumanDrawCall, HumanLightRig, HumanMeshData, SkinnedVertex};
+use ab_render::sky::{CloudVolume, SkySettings};
 use ab_render::Renderer;
 use web_time::Instant;
 use winit::application::ApplicationHandler;
@@ -56,6 +57,9 @@ pub struct AppContext {
     replaced_human_meshes: Vec<usize>,
     human_draws: Vec<HumanDrawCall>,
     human_light_rig: HumanLightRig,
+    sky: Option<SkySettings>,
+    clouds: Option<[Arc<CloudVolume>; 2]>,
+    clouds_changed: bool,
 }
 
 impl AppContext {
@@ -76,6 +80,9 @@ impl AppContext {
             replaced_human_meshes: Vec::new(),
             human_draws: Vec::new(),
             human_light_rig: HumanLightRig::studio_portrait(),
+            sky: None,
+            clouds: None,
+            clouds_changed: false,
         }
     }
 
@@ -118,6 +125,26 @@ impl AppContext {
     /// Submits a skinned/PBR human draw call for the current frame.
     pub fn submit_human_draw(&mut self, draw: HumanDrawCall) {
         self.human_draws.push(draw);
+    }
+
+    /// Draws a sky behind the scene, or the plain background again.
+    pub fn set_sky(&mut self, sky: Option<SkySettings>) {
+        self.sky = sky;
+    }
+
+    /// Sets the clouds of the sky: an earlier and a later state that `SkySettings::blend` goes
+    /// between. `None` removes them.
+    pub fn set_clouds(&mut self, clouds: Option<[Arc<CloudVolume>; 2]>) {
+        self.clouds = clouds;
+        self.clouds_changed = true;
+    }
+
+    fn send_sky(&mut self, renderer: &mut Renderer) {
+        renderer.set_sky(self.sky);
+        if self.clouds_changed {
+            self.clouds_changed = false;
+            renderer.set_clouds(self.clouds.as_ref().map(|[a, b]| (&**a, &**b)));
+        }
     }
 
     /// Sets the active 3-point studio lighting rig used by `HumanPbrPipeline`.
@@ -201,6 +228,7 @@ impl<G: Game> AppRunner<G> {
                 }
             }
 
+            self.ctx.send_sky(renderer);
             let mut draw_items = self.ctx.scene.collect_draw_items();
             draw_items.append(&mut self.ctx.frame_draw_items);
             let human_draws: Vec<HumanDrawCall> = self.ctx.human_draws.drain(..).collect();
@@ -331,6 +359,7 @@ impl<G: Game + 'static> ApplicationHandler<UserEvent> for AppRunner<G> {
             self.renderer = None;
             self.window = None;
             self.ctx.uploaded_human_meshes = 0;
+            self.ctx.clouds_changed = true;
         }
     }
 
@@ -489,6 +518,7 @@ pub fn capture_frame<G: Game>(
     for mesh in &ctx.human_meshes {
         renderer.upload_human_mesh(mesh);
     }
+    ctx.send_sky(&mut renderer);
     let mut items = ctx.scene.collect_draw_items();
     items.append(&mut ctx.frame_draw_items);
     Ok(renderer.render_to_rgba(&ctx.camera, &items, &ctx.human_light_rig, &ctx.human_draws))

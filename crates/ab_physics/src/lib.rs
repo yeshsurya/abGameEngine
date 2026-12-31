@@ -5,6 +5,7 @@
 //! - [`metal`]: bars, tubes, frames and sheets that flex, stay bent and break.
 //! - [`water`]: tanks and pools of real water that splash, slosh and push things around.
 //! - [`sea`]: open sea with wind waves that things float on.
+//! - [`sky`]: air that rises, cools and makes clouds and rain.
 //! - [`PhysicsWorld`]: all of it together.
 //!
 //! Units are meters, kilograms, seconds, newtons and kelvin. `+Y` is up.
@@ -16,6 +17,7 @@ pub mod material;
 pub mod metal;
 pub mod rigid;
 pub mod sea;
+pub mod sky;
 pub mod water;
 pub mod world;
 
@@ -23,5 +25,6 @@ pub use material::{Metal, ROOM_TEMPERATURE};
 pub use metal::{MetalFrame, Section};
 pub use rigid::{ConvexHull, RigidBody, RigidWorld, Shape};
 pub use sea::Sea;
+pub use sky::{Sky, SkyReport, SkySetup, Sounding};
 pub use water::Water;
 pub use world::{MetalWorld, PhysicsWorld};

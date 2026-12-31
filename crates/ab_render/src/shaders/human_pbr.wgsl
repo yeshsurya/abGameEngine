@@ -15,6 +15,7 @@ struct SceneUniform {
     rim_color: vec4<f32>,      // xyz = color, w = intensity
     ambient_sky: vec4<f32>,    // xyz = sky color, w = exposure
     ambient_ground: vec4<f32>, // xyz = ground color, w = unused
+    cloud_shadow: vec4<f32>,   // corner x and z, 1 / size in x and z; zero size = no clouds
 };
 
 struct ObjectUniform {
@@ -34,6 +35,7 @@ struct ObjectUniform {
 @group(0) @binding(4) var pore_normal_tex: texture_2d<f32>;
 @group(0) @binding(5) var eye_iris_tex: texture_2d<f32>;
 @group(0) @binding(6) var linear_sampler: sampler;
+@group(0) @binding(7) var cloud_shadow_map: texture_2d<f32>;
 
 // Bind Group 1: Per-object model, material, and 64-bone skinning palette
 @group(1) @binding(0) var<uniform> obj: ObjectUniform;
@@ -322,6 +324,13 @@ fn eval_hair_light(
 
 // --- ACES Filmic Tone Mapping (Narkowicz 2015) ---
 
+// Share of sunlight that clouds let through. Samples in every case, as WebGL2 likes it.
+fn cloud_light(p: vec3<f32>) -> f32 {
+    let uv = (p.xz - scene.cloud_shadow.xy) * scene.cloud_shadow.zw;
+    let light = textureSampleLevel(cloud_shadow_map, linear_sampler, uv, 0.0).r;
+    return select(1.0, light, scene.cloud_shadow.z > 0.0);
+}
+
 fn aces_filmic(x: vec3<f32>) -> vec3<f32> {
     let a = 2.51;
     let b = 0.03;
@@ -386,7 +395,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         shadow_uv.x >= 0.0 && shadow_uv.x <= 1.0 &&
         shadow_uv.y >= 0.0 && shadow_uv.y <= 1.0 &&
         proj.z >= 0.0 && proj.z <= 1.0;
-    let key_shadow = select(1.0, pcf_sum / 9.0, in_shadow_bounds);
+    let key_shadow = select(1.0, pcf_sum / 9.0, in_shadow_bounds) * cloud_light(in.world_pos);
 
     // Unpack material parameters.
     let albedo = obj.base_color.rgb;

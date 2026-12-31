@@ -4,6 +4,7 @@ pub mod hair;
 pub mod ibl;
 pub mod mesh;
 pub mod pbr_human;
+pub mod sky;
 
 use std::collections::HashMap;
 
@@ -79,6 +80,9 @@ pub struct Renderer {
     instance_buffer: wgpu::Buffer,
     instance_capacity: usize,
     human_pbr: HumanPbrPipeline,
+    /// Built when first used.
+    sky_pipeline: Option<sky::SkyPipeline>,
+    sky: Option<sky::SkySettings>,
     pub clear_color: [f64; 4],
     pub sun_direction: Vec3,
     pub sun_color: Vec3,
@@ -364,6 +368,8 @@ impl Renderer {
             instance_buffer,
             instance_capacity: initial_capacity,
             human_pbr,
+            sky_pipeline: None,
+            sky: None,
             clear_color,
             sun_direction: Vec3::new(-0.45, -0.8, -0.4).normalize(),
             sun_color: Vec3::new(1.0, 0.96, 0.88),
@@ -472,6 +478,30 @@ impl Renderer {
 
     pub fn upload_human_mesh(&mut self, data: &HumanMeshData) -> usize {
         self.human_pbr.upload_mesh(&self.device, data)
+    }
+
+    fn sky_pipeline(&mut self) -> &mut sky::SkyPipeline {
+        self.sky_pipeline.get_or_insert_with(|| {
+            sky::SkyPipeline::new(&self.device, &self.queue, self.config.format, DEPTH_FORMAT, self.sample_count)
+        })
+    }
+
+    /// Draws this sky behind the scene from now on, or the plain clear color again.
+    pub fn set_sky(&mut self, sky: Option<sky::SkySettings>) {
+        self.sky = sky;
+    }
+
+    /// Sets the clouds of the sky as two states to blend between, or removes them.
+    pub fn set_clouds(&mut self, clouds: Option<(&sky::CloudVolume, &sky::CloudVolume)>) {
+        let (device, queue) = (self.device.clone(), self.queue.clone());
+        match clouds {
+            Some((old, new)) => self.sky_pipeline().set_clouds(&device, &queue, old, new),
+            None => {
+                if let Some(p) = &mut self.sky_pipeline {
+                    p.clear_clouds();
+                }
+            }
+        }
     }
 
     pub fn replace_human_mesh(&mut self, mesh_id: usize, data: &HumanMeshData) {
@@ -628,6 +658,16 @@ impl Renderer {
             );
         }
 
+        if let Some(sky) = self.sky {
+            let (device, queue, size) = (self.device.clone(), self.queue.clone(), self.size());
+            let pipeline = self.sky_pipeline();
+            pipeline.prepare(&device, &queue, camera, &sky, size);
+            let shadows = pipeline.shadows(sky.blend.clamp(0.0, 1.0));
+            self.human_pbr.set_cloud_shadow(&device, &queue, shadows);
+        } else {
+            self.human_pbr.set_cloud_shadow(&self.device, &self.queue, None);
+        }
+
         if !human_draws.is_empty() {
             self.human_pbr.prepare(
                 &self.device,
@@ -645,6 +685,10 @@ impl Renderer {
                 label: Some("ab_render_encoder"),
             });
 
+        let sky = self.sky.and(self.sky_pipeline.as_ref());
+        if let Some(sky) = sky {
+            sky.record_march(&mut encoder);
+        }
         if !human_draws.is_empty() {
             self.human_pbr.record_shadow_pass(&mut encoder, human_draws);
         }
@@ -677,6 +721,9 @@ impl Renderer {
                 occlusion_query_set: None,
             });
 
+            if let Some(sky) = sky {
+                sky.record_lay(&mut pass);
+            }
             if !batches.is_empty() {
                 pass.set_pipeline(&self.pipeline);
                 pass.set_bind_group(0, &self.camera_bind_group, &[]);

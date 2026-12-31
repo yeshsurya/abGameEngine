@@ -363,6 +363,7 @@ struct SceneUniform {
     rim_color: [f32; 4],
     ambient_sky: [f32; 4],
     ambient_ground: [f32; 4],
+    cloud_shadow: [f32; 4],
 }
 
 #[repr(C)]
@@ -442,6 +443,9 @@ pub struct HumanPbrPipeline {
 
     scene_uniform_buffer: wgpu::Buffer,
     scene_bind_group: wgpu::BindGroup,
+    scene_parts: SceneParts,
+    /// Texture, and corner and inverse size in meters; zero without clouds.
+    cloud_shadow: (wgpu::Texture, [f32; 4]),
 
     _sss_lut_texture: wgpu::Texture,
     _pore_normal_texture: wgpu::Texture,
@@ -453,7 +457,112 @@ pub struct HumanPbrPipeline {
     meshes: Vec<GpuHumanMesh>,
 }
 
+/// What the scene bind group is made of, to build it again when cloud shadows change size.
+struct SceneParts {
+    layout: wgpu::BindGroupLayout,
+    shadow_view: wgpu::TextureView,
+    shadow_sampler: wgpu::Sampler,
+    sss_lut_view: wgpu::TextureView,
+    pore_normal_view: wgpu::TextureView,
+    eye_iris_view: wgpu::TextureView,
+    linear_sampler: wgpu::Sampler,
+}
+
+impl SceneParts {
+    fn group(&self, device: &wgpu::Device, uniform: &wgpu::Buffer, clouds: &wgpu::Texture) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("human_scene_bg"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&self.shadow_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.shadow_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&self.sss_lut_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&self.pore_normal_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&self.eye_iris_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(&clouds.create_view(&wgpu::TextureViewDescriptor::default())),
+                },
+            ],
+        })
+    }
+}
+
+fn shadow_texture_for_clouds(device: &wgpu::Device, queue: &wgpu::Queue, size: [u32; 2], light: &[u8]) -> wgpu::Texture {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("cloud_shadow_texture"),
+        size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    write_cloud_shadow(queue, &texture, light);
+    texture
+}
+
+fn write_cloud_shadow(queue: &wgpu::Queue, texture: &wgpu::Texture, light: &[u8]) {
+    queue.write_texture(
+        texture.as_image_copy(),
+        light,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(texture.width()),
+            rows_per_image: Some(texture.height()),
+        },
+        texture.size(),
+    );
+}
+
 impl HumanPbrPipeline {
+    /// Sets where clouds dim the key light: share of light by x and z, the size of that grid, and
+    /// its corner and the inverse of its extent in meters. `None` for a clear sky.
+    pub fn set_cloud_shadow(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        shadow: Option<([u32; 2], Vec<u8>, [f32; 4])>,
+    ) {
+        let Some((size, light, place)) = shadow else {
+            self.cloud_shadow.1 = [0.0; 4];
+            return;
+        };
+        let texture = &self.cloud_shadow.0;
+        if [texture.width(), texture.height()] == size {
+            write_cloud_shadow(queue, texture, &light);
+        } else {
+            let texture = shadow_texture_for_clouds(device, queue, size, &light);
+            self.scene_bind_group = self.scene_parts.group(device, &self.scene_uniform_buffer, &texture);
+            self.cloud_shadow.0 = texture;
+        }
+        self.cloud_shadow.1 = place;
+    }
+
     /// Creates the shadow map, procedural skin/pore/iris textures, bind groups, and both render pipelines.
     pub fn new(
         device: &wgpu::Device,
@@ -642,43 +751,30 @@ impl HumanPbrPipeline {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
-        let scene_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("human_scene_bg"),
-            layout: &scene_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: scene_uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&shadow_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&shadow_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&sss_lut_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(&pore_normal_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(&eye_iris_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::Sampler(&linear_sampler),
-                },
-            ],
-        });
+        let cloud_shadow = shadow_texture_for_clouds(device, queue, [1, 1], &[255]);
+        let scene_parts = SceneParts {
+            layout: scene_bgl.clone(),
+            shadow_view: shadow_view.clone(),
+            shadow_sampler: shadow_sampler.clone(),
+            sss_lut_view: sss_lut_view.clone(),
+            pore_normal_view: pore_normal_view.clone(),
+            eye_iris_view: eye_iris_view.clone(),
+            linear_sampler: linear_sampler.clone(),
+        };
+        let scene_bind_group = scene_parts.group(device, &scene_uniform_buffer, &cloud_shadow);
 
         let object_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -877,6 +973,8 @@ impl HumanPbrPipeline {
             shadow_light_bind_group,
             scene_uniform_buffer,
             scene_bind_group,
+            scene_parts,
+            cloud_shadow: (cloud_shadow, [0.0; 4]),
             _sss_lut_texture: sss_lut_texture,
             _pore_normal_texture: pore_normal_texture,
             _eye_iris_texture: eye_iris_texture,
@@ -1024,6 +1122,7 @@ impl HumanPbrPipeline {
                 light_rig.ambient_ground.z,
                 pixel_scale,
             ],
+            cloud_shadow: self.cloud_shadow.1,
         };
         queue.write_buffer(
             &self.scene_uniform_buffer,
@@ -1218,7 +1317,7 @@ mod tests {
     #[test]
     fn uniform_and_vertex_layouts_match_wgsl_alignment() {
         assert_eq!(std::mem::size_of::<SkinnedVertex>(), 80);
-        assert_eq!(std::mem::size_of::<SceneUniform>(), 272);
+        assert_eq!(std::mem::size_of::<SceneUniform>(), 288);
         assert_eq!(std::mem::size_of::<ObjectUniform>(), 128 + MAX_BONES * 64);
         assert!(std::mem::size_of::<ObjectUniform>() <= 16_384);
     }

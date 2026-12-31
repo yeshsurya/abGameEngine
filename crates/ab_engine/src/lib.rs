@@ -12,11 +12,13 @@ pub use ab_render as render;
 pub use log;
 
 pub mod character;
+pub mod clouds;
 pub mod metal;
 pub mod water;
 
 pub mod prelude {
     pub use crate::character::{muscle_mesh, skeleton_debug_mesh, Character};
+    pub use crate::clouds::{cloud_volume, LiveSky};
     pub use crate::metal::{metal_mesh, shape_mesh};
     pub use crate::water::{sea_mesh, water_mesh};
     pub use ab_animation::{
@@ -35,9 +37,11 @@ pub mod prelude {
         SphParticle,
     };
     pub use ab_physics::{
-        ConvexHull, Metal, MetalFrame, MetalWorld, PhysicsWorld, RigidBody, RigidWorld, Sea, Section, Shape, Water,
+        ConvexHull, Metal, MetalFrame, MetalWorld, PhysicsWorld, RigidBody, RigidWorld, Sea, Section, Shape, Sky,
+        SkyReport, SkySetup, Sounding, Water,
     };
     pub use ab_platform::{AppConfig, AppContext, Game};
+    pub use ab_render::sky::{Atmosphere, CloudVolume, SkySettings};
 
     #[cfg(not(target_os = "android"))]
     pub use ab_platform::run_app;

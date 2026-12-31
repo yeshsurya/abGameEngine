@@ -20,17 +20,20 @@ A lightweight, cross-platform **3D code-first game engine** written in Rust (`wg
   - **Level 1 (`BallisticSystem`)**: Gravity, drag, wind/attractor/vortex fields, emitters, lifetime curves, and Plane/AABB/Sphere collisions with bounce & friction
   - **Level 2 (`PbdSystem`)**: 3D Spatial Hash particle-to-particle collisions (granular ball pits) + XPBD constraints (ropes, cloth, squishy 3D soft-bodies)
   - **Level 3 (`SphFluidSystem`)**: Real-time 3D SPH fluid simulation (Poly6 density, Spiky pressure gradient, Viscosity Laplacian)
-- `crates/ab_physics` — Rigid bodies, deformable metal and water:
+- `crates/ab_physics` — Rigid bodies, deformable metal, water and weather:
   - `RigidWorld` — boxes, spheres, capsules and convex hulls with real densities that stack, slide, roll and bounce
   - `MetalFrame` — bars, tubes, I-beams, welded frames and sheets that flex, stay bent past the yield strength, harden, tear or shatter, conduct heat, expand, soften, glow and melt
   - `material` — measured data for mild steel, 4340 alloy steel, 2024 aluminum, copper and gray cast iron (Johnson-Cook strength and fracture)
   - `Water` — incompressible water in tanks (APIC particles on a grid): it splashes, sloshes and keeps its volume, and its pressure is solved together with rigid bodies, so they float, sink, tip and get swept away by their real weight
   - `Sea` — open sea with waves set by wind speed (Pierson-Moskowitz spectrum) and floating bodies; bodies leave no wake
+  - `Sky` — a box of moving air in which clouds form by themselves: anelastic flow with an exact pressure solve, condensation and its heat, Kessler rain with evaporation and downdrafts, ground heating and wind. `Sounding` holds real skies: trade-wind cumulus (BOMEX) and thunderstorm air (Weisman & Klemp). No ice physics, lightning, tornadoes or mountains
   - `PhysicsWorld` (also `MetalWorld`) — all of it together. Metal frames do not feel water yet
 - `crates/ab_render` — `wgpu` 3D renderer with instanced lit pipeline + **Human PBR Pipeline** (Cook-Torrance GGX, 4-bone GPU skinning, 2048x2048 PCF soft shadows, Pre-Integrated Skin SSS LUT, procedural pore micro-normals, parallax wet-cornea eye shader, strand hair with Marschner R/TT/TRT fiber scattering and volumetric self-shadowing, 4x MSAA with alpha-to-coverage, studio IBL, and ACES tone mapping)
+  - `sky` — `Atmosphere` (sky and sun color from air and haze scattering, and matching lights), volumetric clouds with self-shadowing, rain shafts and cloud shadows on meshes, and an endless ground. Clouds are always behind meshes
 - `crates/ab_platform` — Cross-platform app lifecycle and fixed-timestep game loop
 - `crates/ab_engine` — Public SDK facade (`use ab_engine::prelude::*;`)
   - `metal_mesh` and `shape_mesh` draw metal frames and rigid shapes; `HumanMaterial::metal` makes them glow by temperature
+  - `LiveSky` runs a `Sky` on its own thread, faster than life, and feeds it to the renderer; `cloud_volume` packs one by hand
   - `water_mesh` and `sea_mesh` draw water surfaces with `HumanMaterial::water` (Fresnel reflection, tint by depth, foam); submit them last
   - `Character::from_gltf` turns a rigged `.glb` of any joint count into a playable skeleton, clips and render parts; `skeleton_debug_mesh` draws the bones and `muscle_mesh` the muscles, colored by activation and bulging as they shorten
 - `crates/ab_cli` — Developer CLI (`ab doctor`, `ab new`, `ab run desktop`, `ab dev web`, `ab build android`)
@@ -39,7 +42,8 @@ A lightweight, cross-platform **3D code-first game engine** written in Rust (`wg
 - `games/human_showcase` — Interactive 3D digital human bust demonstrating Skin SSS, multi-layer eyes, 15,000-strand hair driven by XPBD chains, strand brows and lashes, GPU skinning, FACS facial expressions, and 3 studio lighting rigs
 - `games/human_body` — Full-body mannequin on the anatomical skeleton: walking, joint range-of-motion sweeps, three builds, bone and muscle views, muscle-driven and limp physics, and a viewer for your own rigged `.glb`
 - `games/metal_lab` — Five metal scenes: bars hit by rollers, a dented sheet, a pyramid of blocks, a forge with torch and press, and a crash frame hitting a wall
-- `games/water_lab` — Four water scenes: a dam breaking onto crates, a pool of floating and sinking things, a hose filling a tank, and a boat at sea
+- `games/water_lab` — Four water scenes: a dam breaking onto crates, a pool of floating and sinking things, a hose filling a tank, and a boat at sea under simulated clouds
+- `games/cloud_lab` — Four skies that make their own clouds: fair-weather cumulus, a thunderstorm, an overcast layer, and one cloud from start to end
 - `templates/web` — Responsive WebAssembly HTML/CSS shell
 - `templates/android` — Android Studio Gradle template
 
@@ -68,6 +72,9 @@ cargo run -p ab_cli -- run --game metal_lab --release
 # Run the water physics lab (1-4 scene, Space act, W/S wind at sea, R restart)
 cargo run -p ab_cli -- run --game water_lab --release
 
+# Run the cloud lab (1-4 sky, Space warm bubble, WASD/QE fly, arrows sun and speed, R restart)
+cargo run -p ab_cli -- run --game cloud_lab --release
+
 # Render the showcase to a PNG without opening a window (args: file yaw pitch distance lighting)
 cargo run --release -p human_showcase --example capture -- shot.png 0.6 0.1 1.2 golden
 
@@ -86,3 +93,5 @@ Muscle parameters and attachment paths in `crates/ab_animation/src/muscle_data.r
 - Water at 20 °C (998.2 kg/m³) and sea waves: Pierson & Moskowitz (1964) spectrum for a fully developed sea
 - Water solver: Jiang et al. (2015) affine particle-in-cell; Batty, Bertails & Bridson (2007) for coupling with solids. Tests compare it with Martin & Moyce's (1952) dam-break measurements (within 13 %), hydrostatic pressure, and the theoretical period of sloshing
 - Estimates, not measurements: drag and wave damping of bodies at sea, the color and murkiness of water, and the densities of the demo's objects
+- Clouds: rain from Kessler (1969) as coded for DCMIP 2016; saturation from Bolton (1980); cloud base from Lawrence (2005); air scattering from Bruneton & Neyret (2008). Tests compare with the rising bubbles of Bryan & Fritsch (2002), dry and cloudy, and with cloud cover, base and top of the BOMEX comparison (Siebesma et al. 2003)
+- Estimates in the sky: the overcast sounding, raindrop and snowflake sizes for drawing, light scattered many times, and detail finer than the grid, which is added only for looks

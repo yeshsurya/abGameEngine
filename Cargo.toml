@@ -18,6 +18,7 @@ members = [
     "games/human_body",
     "games/metal_lab",
     "games/water_lab",
+    "games/cloud_lab",
 ]
 
 [workspace.package]

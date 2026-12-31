@@ -12,6 +12,7 @@
 
 use std::collections::HashMap;
 
+use ab_engine::clouds::sky_settings;
 use ab_engine::math::{DQuat, DVec3};
 use ab_engine::physics::material::MILD_STEEL;
 use ab_engine::prelude::*;
@@ -19,9 +20,12 @@ use ab_engine::render::pbr_human::{HumanDrawCall, HumanLightRig, HumanMaterial, 
 
 const SCENES: usize = 4;
 const TITLES: [&str; SCENES] = ["breaking dam", "pool", "hose", "open sea"];
+/// What the sea throws back of the light on it.
+const SEA: Vec3 = Vec3::new(0.02, 0.05, 0.07);
 /// Things dropped in at a time.
 const MOST_DROPPED: usize = 8;
-const HORIZON: [f32; 3] = [0.50, 0.61, 0.70];
+/// Seconds that pass in the sky for each second of play.
+const SKY_SPEED: f64 = 20.0;
 
 /// Typical densities, kg/m^3. Hollow things count their air.
 const PINE: f64 = 500.0;
@@ -61,7 +65,9 @@ pub struct WaterLabGame {
     water_mesh: usize,
     sea_mesh: usize,
     floor_meshes: [usize; 2],
-    sky: usize,
+    sky: Option<LiveSky>,
+    /// The `capture` example waits for the sky.
+    recording: bool,
     frame: u32,
     time: f32,
     script: Vec<u32>,
@@ -88,7 +94,8 @@ impl Default for WaterLabGame {
             water_mesh: 0,
             sea_mesh: 0,
             floor_meshes: [0; 2],
-            sky: 0,
+            sky: None,
+            recording: false,
             frame: 0,
             time: 0.0,
             script: Vec::new(),
@@ -107,6 +114,7 @@ impl WaterLabGame {
     pub fn with_state(mut self, scene: usize, script: Vec<u32>) -> Self {
         self.scene = scene.min(SCENES - 1);
         self.script = script;
+        self.recording = true;
         self
     }
 
@@ -210,6 +218,24 @@ impl WaterLabGame {
         }
         points.push(DVec3::new(2.2, 0.42, 0.0));
         ConvexHull::new(&points).map_or(Shape::Sphere { radius: 1.0 }, Shape::Hull)
+    }
+
+    /// Fair-weather clouds over the sea, on their own thread.
+    fn start_sky(&mut self) {
+        let side = if cfg!(target_arch = "wasm32") { 32 } else { 64 };
+        let sky = Sky::new(&SkySetup {
+            sounding: Sounding::trade_wind(),
+            cells: [side, 44, side],
+            cell: [7680.0 / side as f32, 62.5],
+            heating: 0.012,
+            moistening: 6e-5,
+            renewal: 7200.0,
+            seed: 4,
+        });
+        let sun = Vec3::new(-0.55, 0.5, -0.65);
+        let mut live = LiveSky::new(sky, sun, SKY_SPEED, 3000.0);
+        live.wait = self.recording;
+        self.sky = Some(live);
     }
 
     fn build_sea(&mut self) {
@@ -365,31 +391,6 @@ fn floor_tiles(odd: i32) -> HumanMeshData {
     mesh
 }
 
-/// Inside of a large ball, from the color of the horizon to that of the zenith.
-fn sky_dome() -> HumanMeshData {
-    const ROWS: u32 = 24;
-    const AROUND: u32 = 48;
-    let top = Vec3::new(0.09, 0.23, 0.46);
-    let mut mesh = HumanMeshData { vertices: Vec::new(), indices: Vec::new() };
-    for row in 0..=ROWS {
-        let height = row as f32 / ROWS as f32 * 1.6 - 0.1;
-        for i in 0..=AROUND {
-            let around = i as f32 / AROUND as f32 * std::f32::consts::TAU;
-            let n = Vec3::new(height.cos() * around.cos(), height.sin(), height.cos() * around.sin());
-            let color = Vec3::from(HORIZON).lerp(top, n.y.max(0.0).powf(0.55));
-            mesh.vertices.push(plain((n * 1400.0).to_array(), (-n).to_array(), color.to_array()));
-        }
-    }
-    for row in 0..ROWS {
-        for i in 0..AROUND {
-            let a = row * (AROUND + 1) + i;
-            let b = a + AROUND + 1;
-            mesh.indices.extend([a, a + 1, b + 1, a, b + 1, b]);
-        }
-    }
-    mesh
-}
-
 impl Game for WaterLabGame {
     fn init(&mut self, ctx: &mut AppContext) {
         ctx.camera.fov_y_radians = 32.0_f32.to_radians();
@@ -397,7 +398,6 @@ impl Game for WaterLabGame {
         ctx.camera.far = 2000.0;
         let empty = HumanMeshData { vertices: vec![plain([0.0; 3], [0.0, 1.0, 0.0], [0.0; 3])], indices: vec![0, 0, 0] };
         self.floor_meshes = [0, 1].map(|odd| ctx.register_human_mesh(&floor_tiles(odd)));
-        self.sky = ctx.register_human_mesh(&sky_dome());
         self.water_mesh = ctx.register_human_mesh(&empty);
         self.sea_mesh = ctx.register_human_mesh(&sea_mesh(&Sea::calm(0.0), Vec3::ZERO));
         self.build();
@@ -412,18 +412,21 @@ impl Game for WaterLabGame {
         self.simulate(f64::from(dt));
 
         ctx.camera.set_orbit(self.focus, self.distance, self.yaw, self.pitch);
+        let air = Atmosphere { sun: Vec3::new(-0.55, 0.5, -0.65).normalize(), ..Default::default() };
         let mut rig = HumanLightRig::studio_portrait();
         rig.shadow_focus = self.focus;
         if self.world.sea.is_some() {
-            // Afternoon sun and blue sky.
-            rig.key_dir = Vec3::new(0.55, -0.5, 0.65).normalize();
-            rig.key_intensity *= 1.1;
-            rig.fill_intensity *= 0.3;
-            rig.rim_intensity = 0.0;
-            rig.ambient_sky = Vec3::new(0.34, 0.48, 0.66);
-            rig.ambient_ground = Vec3::new(0.40, 0.46, 0.50);
-            rig.shadow_extent = 6.0;
+            if self.sky.is_none() {
+                self.start_sky();
+            }
+            rig = HumanLightRig { shadow_focus: self.focus, shadow_extent: 6.0, ..air.light_rig(SEA) };
+            let blend = self.sky.as_mut().and_then(|s| s.update(ctx, dt));
+            if blend.is_none() {
+                ctx.set_clouds(None);
+            }
+            ctx.set_sky(Some(sky_settings(air, blend.unwrap_or(0.0), self.time)));
         } else {
+            ctx.set_sky(None);
             rig.rim_intensity *= 0.6;
             rig.shadow_extent = 2.6;
         }
@@ -451,10 +454,10 @@ impl Game for WaterLabGame {
             draw(id, Mat4::from_rotation_translation(body.rotation.as_quat(), body.position.as_vec3()), material);
         }
         if let Some(sea) = &self.world.sea {
-            draw(self.sky, Mat4::from_translation(ctx.camera.eye.with_y(0.0)), HumanMaterial::debug_solid());
             ctx.update_human_mesh_vertices(self.sea_mesh, &sea_mesh(sea, self.focus).vertices);
             // Deep clean sea hides things within several meters.
-            let water = HumanMaterial::water([0.010, 0.055, 0.075], 0.35, 0.13, self.time, HORIZON, 0.0016);
+            let horizon = air.horizon_on_screen(self.focus - ctx.camera.eye, 1.05).to_array();
+            let water = HumanMaterial::water([0.010, 0.055, 0.075], 0.35, 0.13, self.time, horizon, 0.0016);
             draw(self.sea_mesh, Mat4::IDENTITY, water);
         } else {
             for (id, shade) in self.floor_meshes.into_iter().zip([0.10, 0.16]) {
