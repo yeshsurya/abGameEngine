@@ -211,6 +211,9 @@ pub struct SkySettings {
     pub detail: f32,
     /// Whether clouds go on beyond the grid by repeating, or the sky is clear there.
     pub repeat: bool,
+    /// Light lost to fog per meter near the ground, and how deep the fog is, m.
+    pub fog: f32,
+    pub fog_depth: f32,
     /// Most samples along a view ray. More is smoother and slower.
     pub steps: u32,
 }
@@ -225,6 +228,8 @@ impl Default for SkySettings {
             time: 0.0,
             detail: 0.75,
             repeat: true,
+            fog: 0.0,
+            fog_depth: 150.0,
             steps: 160,
         }
     }
@@ -562,8 +567,8 @@ impl SkyPipeline {
         });
         let uniform = SkyUniform {
             right: four(right * tan * camera.aspect, f32::from(u8::from(sky.repeat))),
-            up: four(up * tan, 0.0),
-            ahead: four(ahead, 0.0),
+            up: four(up * tan, sky.fog),
+            ahead: four(ahead, sky.fog_depth),
             eye: four(camera.eye, sky.exposure),
             sun: four(air.sun.normalize_or(Vec3::Y), HAZE_FORWARD),
             sunlight: four(air.sunlight(1500.0), 0.0),

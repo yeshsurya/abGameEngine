@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use ab_math::Vec3;
-use ab_physics::{Sky, SkyReport};
+use ab_physics::{AirMap, Aloft, Sky, SkyReport, Surface};
 use ab_platform::AppContext;
 use ab_render::sky::{Atmosphere, CloudVolume, SkySettings};
 
@@ -101,6 +101,8 @@ struct Moment {
     report: SkyReport,
     /// Wind along the ground and its height.
     wind: (Vec<[f32; 2]>, f32),
+    air: Arc<AirMap>,
+    ground: Vec<Surface>,
 }
 
 /// Works out moments one after another.
@@ -122,6 +124,8 @@ impl Worker {
             volume: Arc::new(cloud_volume(&self.sky, self.sun)),
             report: self.sky.report(),
             wind: self.sky.ground_wind(),
+            air: Arc::new(self.sky.air_map()),
+            ground: (0..self.sky.cells()[0] * self.sky.cells()[2]).map(|c| self.sky.surface_of(c)).collect(),
         }
     }
 }
@@ -157,7 +161,7 @@ impl LiveSky {
     /// Takes over a sky, lets `settle` seconds pass in it, and runs it at `speed` times life.
     pub fn new(sky: Sky, sun: Vec3, speed: f64, settle: f32) -> Self {
         // About five moments a second.
-        let stride = (speed as f32 * 0.2).clamp(1.0, 24.0);
+        let stride = (speed as f32 * 0.2).clamp(1.0, 60.0);
         let mut worker = Worker { sky, sun, stride };
         #[cfg(not(target_arch = "wasm32"))]
         let source = {
@@ -262,6 +266,22 @@ impl LiveSky {
         };
         let row = |k: i32| at(0, k).lerp(at(1, k), gx - fx);
         Some((row(0).lerp(row(1), gz - fz), b.wind.1))
+    }
+
+    /// All the air of the sky now, for [`ab_physics::Wind::follow_sky`]. `None` while it settles.
+    pub fn air(&self) -> Option<Aloft> {
+        let (a, b) = (self.past.as_ref()?, self.next.as_ref()?);
+        let blend = (((self.clock - a.time) / (b.time - a.time).max(1e-6)) as f32).clamp(0.0, 1.0);
+        Some(Aloft { past: a.air.clone(), next: b.air.clone(), blend })
+    }
+
+    /// Temperature, rain, snow and fog on the ground at a place, m. `None` while the sky settles.
+    pub fn surface(&self, x: f32, z: f32) -> Option<Surface> {
+        let m = self.next.as_ref()?;
+        let v = &m.volume;
+        let [nx, nz] = [v.size[0] as usize, v.size[1] as usize];
+        let cell = |x: f32, offset: f32, extent: f32, n: usize| ((x - offset) / extent * n as f32).floor().rem_euclid(n as f32) as usize % n;
+        m.ground.get(cell(x, v.offset[0], v.extent.x, nx) + nx * cell(z, v.offset[1], v.extent.z, nz)).copied()
     }
 
     /// Minutes that have passed in the sky.

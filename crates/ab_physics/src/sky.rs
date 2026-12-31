@@ -18,8 +18,14 @@
 //! - Storm: Weisman & Klemp (1982).
 //! - Tests: rising bubbles of Bryan & Fritsch (2002).
 //!
-//! Left out: ice (its extra heat, hail and anvil snow), radiation, terrain, and the turning of the
-//! Earth.
+//! What falls through air below 0 C is snow, in the manner of Dudhia's (1989) simple ice: it forms
+//! from thinner cloud, falls slowly, gives off the heat of freezing and takes it back when it melts.
+//!
+//! The weather outside the box reaches it through [`Sky::steer`], [`Sky::lift`] and
+//! [`Sky::turning`]; [`crate::Region`], a forecast, or [`crate::sun`] can supply them.
+//!
+//! Left out: hail, ice inside clouds (droplets stay liquid until they fall), the effect of the sun on
+//! the air itself, and terrain.
 
 use ab_math::Vec3;
 
@@ -32,6 +38,8 @@ const R_VAPOR: f32 = 461.5;
 const CP: f32 = 1004.0;
 /// Heat released by condensation, J/kg.
 const LATENT: f32 = 2.5e6;
+/// Heat released by freezing, J/kg.
+const FUSION: f32 = 3.34e5;
 const EPSILON: f32 = R_DRY / R_VAPOR;
 const KAPPA: f32 = R_DRY / CP;
 /// Pressure at which potential temperature equals temperature, Pa.
@@ -61,6 +69,19 @@ fn droplets(cold: f32, water: f32, pressure: f32) -> f32 {
     }
     (water - most).max(0.0)
 }
+
+/// Share of falling water that is snow: all of it below 0 C, none above 2 C, as flakes take a while
+/// to melt.
+pub fn frozen(temperature: f32) -> f32 {
+    ((275.15 - temperature) / 2.0).clamp(0.0, 1.0)
+}
+
+/// Speed at which snow falls near the ground, m/s. Flakes and crystals fall at 0.1 to 3 m/s.
+const SNOW_SPEED: f32 = 1.2;
+/// Speed at which droplets of 10 millionths of a meter sink (Stokes), m/s.
+const FOG_SPEED: f32 = 0.012;
+/// Snow that melts in a day for each degree above freezing, mm of water (estimate; 2 to 6 usual).
+const MELT: f32 = 4.0;
 
 /// One level of a [`Sounding`].
 #[derive(Clone, Copy, Debug)]
@@ -145,6 +166,28 @@ impl Sounding {
         }
     }
 
+    /// Builds the air from what a balloon reads at each height, lowest first: height above the
+    /// ground in m, temperature in K, relative humidity 0..1, and wind toward `(x, z)` in m/s.
+    pub fn from_readings(pressure: f32, readings: &[(f32, f32, f32, [f32; 2])]) -> Self {
+        let mut levels: Vec<Level> = Vec::new();
+        let (mut p, mut last) = (pressure, None::<(f32, f32)>);
+        for &(height, temperature, humidity, wind) in readings {
+            if let Some((below, colder)) = last {
+                // Weight of the air in between, at its average temperature.
+                p *= (-G * (height - below) / (R_DRY * 0.5 * (temperature + colder))).exp();
+            }
+            last = Some((height, temperature));
+            levels.push(Level {
+                height,
+                theta: temperature * (P0 / p).powf(KAPPA),
+                vapor: humidity.clamp(0.0, 1.0) * saturation(temperature, p),
+                wind,
+            });
+        }
+        assert!(levels.len() > 1, "a sounding needs two readings or more");
+        Self { pressure, levels }
+    }
+
     pub fn at(&self, height: f32) -> Level {
         let above = self.levels.partition_point(|l| l.height <= height).clamp(1, self.levels.len() - 1);
         let (a, b) = (self.levels[above - 1], self.levels[above]);
@@ -223,12 +266,38 @@ pub struct Sky {
     pub heating: f32,
     pub moistening: f32,
     pub renewal: f32,
+    /// Snow lying on the ground, by column, mm of water; ten times as deep when fresh.
+    pub snow: Vec<f32>,
     /// Whether droplets may merge into rain.
     pub rains: bool,
+    /// Whether falling water freezes where it is cold.
+    pub freezes: bool,
+    /// Share of the ground's heat and vapor that each column gets, by x, then z. Empty means all of
+    /// it everywhere. Land beside water makes a sea breeze.
+    pub warm_ground: Vec<f32>,
+    /// Turning of the Earth, 1/s; see [`crate::sun::turning`]. Wind that strays from that of the
+    /// sounding is bent to the right where this is positive. Zero turns it off.
+    pub turning: f32,
+    /// Drag of the ground on the lowest air: 0.001 over sea, 0.01 over woods and towns. Zero turns
+    /// it off.
+    pub drag: f32,
+    /// Slow rise of all the air, m/s at mid-height, which cools it: a few cm/s in a low, negative in
+    /// a high.
+    pub lift: f32,
+    /// Where [`Self::renewal`] leads, when the weather outside has changed.
+    goals: Option<Vec<Goal>>,
     seed: u32,
     solver: Solver,
     /// Longest step taken, s.
     pub longest_step: f32,
+}
+
+/// Air that a level is drawn to: warmth beyond that of its [`Base`], vapor and wind.
+#[derive(Clone, Copy, Debug)]
+struct Goal {
+    heat: f32,
+    vapor: f32,
+    wind: [f32; 2],
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -257,8 +326,95 @@ pub struct SkyReport {
     pub downdraft: f32,
     /// Most droplets anywhere, g/m^3.
     pub densest: f32,
-    /// Heaviest rain at the ground now, mm/h.
+    /// Heaviest rain or snow at the ground now, mm of water per hour.
     pub rain_rate: f32,
+    /// Where the strongest updraft stands, and how fast it is, m/s; see [`crate::Lightning`].
+    pub tower: Vec3,
+    /// Height above which it is freezing, m.
+    pub freezing: f32,
+}
+
+/// Weather at one place on the ground.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Surface {
+    /// K.
+    pub temperature: f32,
+    /// Relative, 0..1.
+    pub humidity: f32,
+    /// mm of water per hour.
+    pub rain: f32,
+    pub snow: f32,
+    /// Snow lying, mm of water.
+    pub snow_cover: f32,
+    /// Droplets in the lowest air, g/m^3.
+    pub fog: f32,
+}
+
+impl Surface {
+    /// Light lost per meter to fog and to what falls. Fog after Kunkel (1984); rain and snow are
+    /// estimates.
+    pub fn haze(&self) -> f32 {
+        144.7e-3 * self.fog.powf(0.88) + 1.5e-4 * self.rain.powf(0.63) + 2.0e-3 * self.snow
+    }
+
+    /// How far one can see, m: where 2 percent of the contrast is left.
+    pub fn visibility(&self) -> f32 {
+        3.912 / (self.haze() + 6.5e-5)
+    }
+}
+
+/// The wind of a [`Sky`] at one moment, for things that fly in it.
+#[derive(Clone, Debug)]
+pub struct AirMap {
+    cells: [usize; 3],
+    cell: [f32; 2],
+    offset: [f32; 2],
+    drift: [f32; 2],
+    flow: [Vec<f32>; 3],
+}
+
+impl AirMap {
+    /// The same wind everywhere.
+    pub fn even(velocity: Vec3) -> Self {
+        Self {
+            cells: [1, 4, 1],
+            cell: [100.0, 100.0],
+            offset: [0.0; 2],
+            drift: [velocity.x, velocity.z],
+            flow: [vec![0.0; 5], vec![0.0, velocity.y, velocity.y, velocity.y, velocity.y], vec![0.0; 5]],
+        }
+    }
+
+    /// Lowest height at which sideways wind is known, m.
+    pub fn lowest(&self) -> f32 {
+        0.5 * self.cell[1]
+    }
+
+    /// Air velocity at a point, m/s, rising and sinking included.
+    pub fn at(&self, p: Vec3) -> Vec3 {
+        let [nx, ny, nz] = self.cells;
+        let layer = nx * nz;
+        // Each part of the flow sits on its own side of the cells.
+        let part = |axis: usize, shift: Vec3, most: usize| {
+            let q = Vec3::new((p.x - self.offset[0]) / self.cell[0], p.y / self.cell[1], (p.z - self.offset[1]) / self.cell[0]) - shift;
+            let (x, z) = (q.x.floor(), q.z.floor());
+            let y = q.y.clamp(0.0, most as f32 - 1.001);
+            let j = y.floor();
+            let wrap = |v: f32, n: usize| (v as i64).rem_euclid(n as i64) as usize;
+            let row = |j: usize, k: f32| {
+                let at = |i: f32| self.flow[axis][wrap(i, nx) + nx * wrap(k, nz) + layer * j];
+                at(x) + (at(x + 1.0) - at(x)) * (q.x - x)
+            };
+            let flat = |j: usize| row(j, z) + (row(j, z + 1.0) - row(j, z)) * (q.z - z);
+            let j0 = j as usize;
+            flat(j0) + (flat(j0 + 1) - flat(j0)) * (y - j)
+        };
+        Vec3::new(
+            part(0, Vec3::new(0.0, 0.5, 0.5), ny) + self.drift[0],
+            part(1, Vec3::new(0.5, 0.0, 0.5), ny + 1),
+            part(2, Vec3::new(0.5, 0.5, 0.0), ny) + self.drift[1],
+        )
+    }
 }
 
 /// Droplets thinner than this, kg/kg, are not called cloud.
@@ -316,7 +472,14 @@ impl Sky {
             heating: setup.heating,
             moistening: setup.moistening,
             renewal: setup.renewal,
+            snow: vec![0.0; nx * nz],
             rains: true,
+            freezes: true,
+            warm_ground: Vec::new(),
+            turning: 0.0,
+            drag: 0.0,
+            lift: 0.0,
+            goals: None,
             seed: setup.seed.max(1),
             longest_step: 12.0,
         };
@@ -384,6 +547,65 @@ impl Sky {
         Vec3::new(self.flow[0][c] + self.drift[0], self.flow[1][c], self.flow[2][c] + self.drift[1])
     }
 
+    /// Lets other air move in: within about `seconds` the average of each level becomes that of the
+    /// sounding, while clouds and gusts live on. Real weather changes over hours.
+    pub fn steer(&mut self, sounding: &Sounding, seconds: f32) {
+        let goal = |(j, b): (usize, &Base)| {
+            let level = sounding.at((j as f32 + 0.5) * self.cell[1]);
+            Goal { heat: level.theta - b.theta, vapor: level.vapor, wind: level.wind }
+        };
+        self.goals = Some(self.base.iter().enumerate().map(goal).collect());
+        self.renewal = seconds.max(1.0);
+    }
+
+    fn goal(&self, j: usize) -> Goal {
+        let b = &self.base[j];
+        self.goals.as_ref().map_or(Goal { heat: 0.0, vapor: b.vapor, wind: b.wind }, |g| g[j])
+    }
+
+    /// Sets [`Self::warm_ground`] from a function of the place in the box, m.
+    pub fn shape_ground(&mut self, share: impl Fn(f32, f32) -> f32) {
+        let [nx, _, nz] = self.cells;
+        let at = |i: usize| (i as f32 + 0.5) * self.cell[0];
+        self.warm_ground = (0..nx * nz).map(|c| share(at(c % nx), at(c / nx))).collect();
+    }
+
+    /// Temperature in a cell, K.
+    fn warmth(&self, c: usize, j: usize) -> f32 {
+        let b = &self.base[j];
+        (b.theta + self.heat[c]) * b.exner + LATENT / CP * self.cloud[c]
+    }
+
+    /// Keeps the present wind, for things that fly.
+    pub fn air_map(&self) -> AirMap {
+        AirMap { cells: self.cells, cell: self.cell, offset: self.offset, drift: self.drift, flow: self.flow.clone() }
+    }
+
+    /// Weather on the ground at a place, m.
+    pub fn surface(&self, x: f32, z: f32) -> Surface {
+        let [nx, _, nz] = self.cells;
+        let wrap = |v: f32, n: usize| (v / self.cell[0]).floor().rem_euclid(n as f32) as usize % n;
+        self.surface_of(wrap(x - self.offset[0], nx) + nx * wrap(z - self.offset[1], nz))
+    }
+
+    /// [`Self::surface`] of a column, counted by x, then z.
+    pub fn surface_of(&self, c: usize) -> Surface {
+        let b = self.base[0];
+        // From the middle of the lowest cell down to the ground, evenly mixed.
+        let temperature = self.warmth(c, 0) + G / CP * 0.5 * self.cell[1];
+        let vapor = self.water[c] - self.cloud[c];
+        let share = if self.freezes { frozen(temperature) } else { 0.0 };
+        let falls = self.rain[c] * b.density * self.sinking(self.rain[c], b.density, share) * 3600.0;
+        Surface {
+            temperature,
+            humidity: (vapor / saturation(self.warmth(c, 0), b.pressure)).clamp(0.0, 1.0),
+            rain: falls * (1.0 - share),
+            snow: falls * share,
+            snow_cover: self.snow[c],
+            fog: self.cloud[c] * b.density * 1e3,
+        }
+    }
+
     /// Wind along the ground, by x and z, m/s, and the height it belongs to, m.
     pub fn ground_wind(&self) -> (Vec<[f32; 2]>, f32) {
         let layer = self.cells[0] * self.cells[2];
@@ -433,6 +655,8 @@ impl Sky {
         let layer = nx * nz;
         let mut out = SkyReport::default();
         let mut covered = vec![false; layer];
+        let mut tower = 0;
+        out.freezing = ny as f32 * self.cell[1];
         for j in 0..ny {
             let low = j as f32 * self.cell[1];
             for (c, covered) in covered.iter_mut().enumerate() {
@@ -446,14 +670,27 @@ impl Sky {
                     out.densest = out.densest.max(cloud * self.base[j].density * 1e3);
                 }
                 let up = self.flow[1][c + j * layer];
+                if up > out.updraft {
+                    tower = c;
+                }
                 out.updraft = out.updraft.max(up);
                 out.downdraft = out.downdraft.min(up);
             }
         }
         out.cover = covered.iter().filter(|c| **c).count() as f32 / layer as f32;
-        let b = self.base[0];
-        for r in &self.rain[..layer] {
-            out.rain_rate = out.rain_rate.max(r * b.density * fall_speed(*r, b.density, b.density) * 3600.0);
+        for c in 0..layer {
+            let s = self.surface_of(c);
+            out.rain_rate = out.rain_rate.max(s.rain + s.snow);
+        }
+        out.tower = Vec3::new(
+            ((tower % nx) as f32 + 0.5) * self.cell[0] + self.offset[0],
+            out.updraft,
+            ((tower / nx) as f32 + 0.5) * self.cell[0] + self.offset[1],
+        );
+        for j in (0..ny).rev() {
+            if self.temperature(j) < 273.15 {
+                out.freezing = (j as f32 + 0.5) * self.cell[1];
+            }
         }
         out
     }
@@ -506,11 +743,87 @@ impl Sky {
         if self.rains {
             self.make_rain(dt);
         }
+        self.melt(dt);
+        self.outside(dt);
         self.renew(dt);
         self.time += f64::from(dt);
         for a in 0..2 {
             self.offset[a] += self.drift[a] * dt;
         }
+    }
+
+    /// Snow on the ground goes where the air is warm, and fog slowly settles as dew.
+    fn melt(&mut self, dt: f32) {
+        let b = self.base[0];
+        let settled = 1.0 - (-FOG_SPEED * dt / self.cell[1]).exp();
+        for c in 0..self.snow.len() {
+            if self.rains && self.cloud[c] > 0.0 {
+                let gone = self.cloud[c] * settled;
+                self.cloud[c] -= gone;
+                self.water[c] -= gone;
+                self.heat[c] += LATENT / (CP * b.exner) * gone;
+                self.puddles[c] += gone * b.density * self.cell[1];
+            }
+        }
+        for c in 0..self.snow.len() {
+            if self.snow[c] > 0.0 {
+                let warm = (self.warmth(c, 0) - 273.15).max(0.0);
+                self.snow[c] = (self.snow[c] - MELT * warm * dt / 86_400.0).max(0.0);
+            }
+        }
+    }
+
+    /// Drag of the ground, the turning of the Earth, and slow rise of the whole sky.
+    fn outside(&mut self, dt: f32) {
+        let layer = self.cells[0] * self.cells[2];
+        if self.drag > 0.0 {
+            for c in 0..layer {
+                let v = [self.flow[0][c] + self.drift[0], self.flow[2][c] + self.drift[1]];
+                let slow = 1.0 / (1.0 + dt * self.drag * v[0].hypot(v[1]) / self.cell[1]);
+                self.flow[0][c] = v[0] * slow - self.drift[0];
+                self.flow[2][c] = v[1] * slow - self.drift[1];
+            }
+        }
+        if self.turning != 0.0 {
+            // `x` is east and `z` south. Pressure balances the wind of the sounding.
+            let (sin, cos) = (self.turning * dt).sin_cos();
+            for j in 0..self.cells[1] {
+                let goal = self.goal(j).wind;
+                let wind = [goal[0] - self.drift[0], goal[1] - self.drift[1]];
+                for c in j * layer..(j + 1) * layer {
+                    let (u, v) = (self.flow[0][c] - wind[0], self.flow[2][c] - wind[1]);
+                    self.flow[0][c] = wind[0] + u * cos - v * sin;
+                    self.flow[2][c] = wind[1] + u * sin + v * cos;
+                }
+            }
+        }
+        if self.lift != 0.0 {
+            let ny = self.cells[1];
+            // Strongest near 5 km, none at the ground and above 10.
+            let rise = |j: usize| self.lift * (std::f32::consts::PI * ((j as f32 + 0.5) * self.cell[1] / 10_000.0).min(1.0)).sin();
+            let means: Vec<[f32; 2]> = (0..ny)
+                .map(|j| {
+                    let mean = |f: &[f32]| f[j * layer..(j + 1) * layer].iter().sum::<f32>() / layer as f32;
+                    [self.base[j].theta + mean(&self.heat), mean(&self.water)]
+                })
+                .collect();
+            for j in 0..ny {
+                let (a, b) = (j.saturating_sub(1), (j + 1).min(ny - 1));
+                let step = dt * rise(j) / ((b - a) as f32 * self.cell[1]);
+                let (cool, dry) = (step * (means[b][0] - means[a][0]), step * (means[b][1] - means[a][1]));
+                for c in j * layer..(j + 1) * layer {
+                    self.heat[c] -= cool;
+                    self.water[c] = (self.water[c] - dry).max(0.0);
+                }
+            }
+        }
+    }
+
+    /// Speed at which rain that is partly snow falls, m/s.
+    fn sinking(&self, rain: f32, density: f32, share: f32) -> f32 {
+        let ground = self.base[0].density_below;
+        let snow = if rain > 0.0 { SNOW_SPEED * (ground / density).powf(0.4) } else { 0.0 };
+        fall_speed(rain, density, ground) * (1.0 - share) + snow * share
     }
 
     /// Heat and vapor rising from the ground, a little uneven.
@@ -520,9 +833,9 @@ impl Sky {
         }
         let share = dt / self.cell[1];
         for c in 0..self.cells[0] * self.cells[2] {
-            let uneven = 0.6 + 0.8 * self.random();
+            let uneven = (0.6 + 0.8 * self.random()) * self.warm_ground.get(c).copied().unwrap_or(1.0);
             self.heat[c] += self.heating * share * uneven;
-            self.water[c] += self.moistening * share * uneven;
+            self.water[c] = (self.water[c] + self.moistening * share * uneven).max(0.0);
         }
     }
 
@@ -647,8 +960,7 @@ impl Sky {
     /// Kessler's scheme: droplets merge, rain sweeps up droplets, falls and evaporates.
     fn make_rain(&mut self, dt: f32) {
         let layer = self.cells[0] * self.cells[2];
-        let ground = self.base[0].density_below;
-        let busy = self.cloud.iter().any(|c| *c > 1e-3) || self.rain.iter().any(|r| *r > 1e-9);
+        let busy = self.cloud.iter().any(|c| *c > 1e-4) || self.rain.iter().any(|r| *r > 1e-9);
         if !busy {
             return;
         }
@@ -657,8 +969,14 @@ impl Sky {
             let warming = LATENT / (CP * b.exner);
             for c in j * layer..(j + 1) * layer {
                 let (cloud, rain) = (self.cloud[c], self.rain[c]);
+                if cloud <= 0.0 && rain <= 0.0 {
+                    continue;
+                }
+                let ice = if self.freezes { frozen(self.warmth(c, j)) } else { 0.0 };
+                let freezing = FUSION / (CP * b.exner) * ice;
                 if cloud > 0.0 {
-                    let merging = 1e-3 * (cloud - 1e-3).max(0.0);
+                    // Snow grows out of far thinner cloud than rain (estimate).
+                    let merging = 1e-3 * (cloud - 1e-3 + 9e-4 * ice).max(0.0);
                     let sweeping = 2.2 * rain.powf(0.875);
                     let left = (cloud - dt * merging) / (1.0 + dt * sweeping);
                     let made = (cloud - left).clamp(0.0, cloud);
@@ -666,7 +984,7 @@ impl Sky {
                     self.water[c] -= made;
                     self.rain[c] += made;
                     // The heat of these droplets now counts as warmth of the air itself.
-                    self.heat[c] += warming * made;
+                    self.heat[c] += (warming + freezing) * made;
                 } else if rain > 0.0 {
                     let t = (b.theta + self.heat[c]) * b.exner;
                     let most = saturation(t, b.pressure);
@@ -681,14 +999,19 @@ impl Sky {
                     let gone = (dt * rate).min(enough).min(rain);
                     self.rain[c] -= gone;
                     self.water[c] += gone;
-                    self.heat[c] -= warming * gone;
+                    self.heat[c] -= (warming + freezing) * gone;
                 }
             }
         }
         // Fall, in steps short enough not to skip a level.
+        let shares: Vec<f32> = if self.freezes {
+            (0..self.rain.len()).map(|c| if self.rain[c] > 0.0 || c + layer < self.rain.len() && self.rain[c + layer] > 0.0 { frozen(self.warmth(c, c / layer)) } else { 0.0 }).collect()
+        } else {
+            vec![0.0; self.rain.len()]
+        };
         let fastest = (0..self.rain.len())
             .filter(|c| self.rain[*c] > 0.0)
-            .map(|c| fall_speed(self.rain[c], self.base[c / layer].density, ground))
+            .map(|c| self.sinking(self.rain[c], self.base[c / layer].density, shares[c]))
             .fold(0.0, f32::max);
         let parts = (fastest * dt / (0.8 * self.cell[1])).ceil().max(1.0);
         let part = dt / parts;
@@ -703,13 +1026,19 @@ impl Sky {
                     if r <= 0.0 {
                         continue;
                     }
-                    let gone = (r * fall_speed(r, b.density, ground) * b.density * share).min(r);
+                    let gone = (r * self.sinking(r, b.density, shares[here]) * b.density * share).min(r);
                     self.rain[here] -= gone;
                     let mass = gone * b.density * self.cell[1];
                     if j == 0 {
                         self.puddles[c] += mass;
+                        self.snow[c] += mass * shares[here];
                     } else {
-                        self.rain[here - layer] += mass / (self.base[j - 1].density * self.cell[1]);
+                        let below = &self.base[j - 1];
+                        let gain = mass / (below.density * self.cell[1]);
+                        self.rain[here - layer] += gain;
+                        // Melting cools the air, freezing warms it.
+                        let melted = shares[here] - shares[here - layer];
+                        self.heat[here - layer] -= FUSION / (CP * below.exner) * melted * gain;
                     }
                 }
             }
@@ -722,14 +1051,14 @@ impl Sky {
             return;
         }
         let layer = self.cells[0] * self.cells[2];
-        let share = dt / self.renewal;
+        let share = dt / self.renewal.max(dt);
         for j in 0..self.cells[1] {
-            let b = self.base[j];
+            let b = self.goal(j);
             let range = j * layer..(j + 1) * layer;
             let mean = |f: &[f32]| f[range.clone()].iter().sum::<f32>() / layer as f32;
             let winds = [b.wind[0] - self.drift[0], b.wind[1] - self.drift[1]];
             let changes = [
-                -mean(&self.heat) * share,
+                (b.heat - mean(&self.heat)) * share,
                 (b.vapor - mean(&self.water)) * share,
                 (winds[0] - mean(&self.flow[0])) * share,
                 (winds[1] - mean(&self.flow[2])) * share,

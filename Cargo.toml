@@ -21,6 +21,7 @@ members = [
     "games/cloud_lab",
     "games/wind_lab",
     "games/gravity_lab",
+    "games/weather_lab",
 ]
 
 [workspace.package]
@@ -49,6 +50,9 @@ env_logger = "0.11"
 pollster = "0.4"
 clap = { version = "4.5", features = ["derive"] }
 web-time = "1.1"
+serde_json = "1.0"
+# HTTPS with its own certificates; used only by the `live-weather` feature of ab_engine.
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
 
 # WebAssembly dependencies
 wasm-bindgen = "0.2"

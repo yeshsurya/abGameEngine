@@ -8,6 +8,7 @@ use crate::rigid::{RigidBody, RigidWorld};
 use crate::sea::Sea;
 use crate::water::{Push, Water};
 use crate::wind::Wind;
+use crate::wing::Wing;
 use crate::air::{blow, Gusts, DRY};
 
 /// Everything that moves, collides, bends and flows.
@@ -20,6 +21,8 @@ pub struct PhysicsWorld {
     pub sea: Option<Sea>,
     /// Air that moves and slows things. Without it they move as in a vacuum.
     pub wind: Option<Wind>,
+    /// Wings of bodies. The air then acts on a winged body through its wings alone.
+    pub wings: Vec<Wing>,
     /// Gravity that was last passed on.
     shared: Gravity,
     gusts: Gusts,
@@ -140,7 +143,18 @@ impl PhysicsWorld {
                     if k % 4 == 0 || self.gusts.at.len() != self.rigid.bodies.len() {
                         self.gusts.look(wind, &self.rigid.bodies);
                     }
+                    for w in &self.wings {
+                        let b = &mut self.rigid.bodies[w.body];
+                        let (force, twist) = w.force(b, self.gusts.at[w.body]);
+                        let (v, spin) = b.response(force * h, twist * h);
+                        b.wake();
+                        b.velocity += v;
+                        b.spin += spin;
+                    }
                     for (i, b) in self.rigid.bodies.iter_mut().enumerate() {
+                        if self.wings.iter().any(|w| w.body == i) {
+                            continue;
+                        }
                         let surface = self.sea.as_ref().and_then(|s| s.surface_near(i)).unwrap_or(DRY);
                         let surface = self.waters.iter().filter_map(|w| w.surface_near(b.position)).fold(surface, f64::max);
                         blow(b, self.gusts.at[i], surface, gravity.at(b.position), h);

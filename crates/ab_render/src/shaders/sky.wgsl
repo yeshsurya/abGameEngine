@@ -6,8 +6,8 @@ const EARTH: f32 = 6360000.0;
 
 struct Sky {
     right: vec4<f32>,    // w = clouds repeat sideways or not
-    up: vec4<f32>,
-    ahead: vec4<f32>,
+    up: vec4<f32>,       // w = light lost per meter to fog
+    ahead: vec4<f32>,    // w = depth of the fog, m
     eye: vec4<f32>,      // w = exposure
     sun: vec4<f32>,      // toward it; w = forward scattering of haze
     sunlight: vec4<f32>,
@@ -267,10 +267,17 @@ fn fs_march(in: Corner) -> @location(0) vec4<f32> {
         let clear = exp(-sky.fade.rgb * dist * thin);
         light = light * clear + mix(horizon, behind, 0.5) * (1.0 - clear) * covered;
     }
-    let color = aces((back * through + light) * sky.eye.w);
+    // Fog on the ground hides everything beyond it.
+    var fog_path = min(max(sky.ahead.w - eye.y, 0.0) / max(dir.y, 1e-4), 60000.0);
+    if (dir.y < 0.0) {
+        fog_path = min(eye.y / max(-dir.y, 1e-4), 60000.0);
+    }
+    let unfogged = exp(-sky.up.w * fog_path);
+    let fog = (sky.ambient.rgb + sky.sunlight.rgb * 0.08) * (0.3 + 0.7 * ground_light(eye.xz));
+    let color = aces(mix(fog, back * through + light, unfogged) * sky.eye.w);
     let dither = (grain(in.position.yx + 17.0) - 0.5) / 255.0;
     // Below the ground there is no sun to be seen.
-    let sun_seen = select(through, 0.0, sky.ground.w > 0.5 && dir.y < 0.0);
+    let sun_seen = select(through * unfogged, 0.0, sky.ground.w > 0.5 && dir.y < 0.0);
     return vec4<f32>(color + dither, sun_seen);
 }
 

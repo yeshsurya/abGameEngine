@@ -263,6 +263,13 @@ impl RigidBody {
         self
     }
 
+    /// Sets how hard the body is to turn about its own axes, kg m^2, when its shape alone does not
+    /// tell, as with wings.
+    pub fn with_inertia(mut self, inertia: DVec3) -> Self {
+        self.inv_inertia = DMat3::from_diagonal(1.0 / inertia);
+        self
+    }
+
     /// Mass that pulls others, kg; fixed bodies pull as if they were free.
     fn pulling(&self) -> f64 {
         if self.is_fixed() { self.volume * self.metal.density } else { self.mass }

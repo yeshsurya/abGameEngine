@@ -11,10 +11,10 @@ struct SceneUniform {
     key_color: vec4<f32>,      // xyz = color, w = intensity
     fill_dir: vec4<f32>,
     fill_color: vec4<f32>,     // xyz = color, w = intensity
-    rim_dir: vec4<f32>,
+    rim_dir: vec4<f32>,        // w = light lost to fog per meter
     rim_color: vec4<f32>,      // xyz = color, w = intensity
     ambient_sky: vec4<f32>,    // xyz = sky color, w = exposure
-    ambient_ground: vec4<f32>, // xyz = ground color, w = unused
+    ambient_ground: vec4<f32>, // xyz = ground color, w = pixel size for hair
     cloud_shadow: vec4<f32>,   // corner x and z, 1 / size in x and z; zero size = no clouds
 };
 
@@ -552,6 +552,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     // 3. ACES Filmic Tone Mapping (linear output to sRGB swapchain).
     let exposure = max(scene.ambient_sky.w, 0.05);
-    let mapped = aces_filmic(max(lit, vec3<f32>(0.0)) * exposure);
+    // Fog glows with the light of the sky and some of the sun.
+    let seen = exp(-scene.rim_dir.w * length(scene.camera_pos.xyz - in.world_pos));
+    let fog = (scene.ambient_sky.rgb + scene.key_color.rgb * (scene.key_color.w * 0.08)) * (0.3 + 0.7 * cloud_light(scene.camera_pos.xyz));
+    let mapped = aces_filmic(mix(fog, max(lit, vec3<f32>(0.0)), seen) * exposure);
     return vec4<f32>(mapped, alpha);
 }

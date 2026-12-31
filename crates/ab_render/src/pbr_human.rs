@@ -235,6 +235,9 @@ pub struct HumanLightRig {
     pub shadow_focus: Vec3,
     /// Half size of the square region covered by the shadow map. Smaller is sharper.
     pub shadow_extent: f32,
+    /// Light lost to fog per meter, for solid meshes and skin; 0 for clear air. Give the sky the same
+    /// with `SkySettings::fog`. Water and hair strands do not fade.
+    pub fog: f32,
 }
 
 const DEFAULT_SHADOW_FOCUS: Vec3 = Vec3::new(0.0, 0.95, 0.0);
@@ -264,6 +267,7 @@ impl HumanLightRig {
             exposure: 1.05,
             shadow_focus: DEFAULT_SHADOW_FOCUS,
             shadow_extent: DEFAULT_SHADOW_EXTENT,
+            fog: 0.0,
         }
     }
 
@@ -284,6 +288,7 @@ impl HumanLightRig {
             exposure: 1.05,
             shadow_focus: DEFAULT_SHADOW_FOCUS,
             shadow_extent: DEFAULT_SHADOW_EXTENT,
+            fog: 0.0,
         }
     }
 
@@ -304,6 +309,7 @@ impl HumanLightRig {
             exposure: 1.10,
             shadow_focus: DEFAULT_SHADOW_FOCUS,
             shadow_extent: DEFAULT_SHADOW_EXTENT,
+            fog: 0.0,
         }
     }
 
@@ -1103,7 +1109,7 @@ impl HumanPbrPipeline {
                 light_rig.fill_color.z,
                 light_rig.fill_intensity,
             ],
-            rim_dir: [rim_dir.x, rim_dir.y, rim_dir.z, 0.0],
+            rim_dir: [rim_dir.x, rim_dir.y, rim_dir.z, light_rig.fog],
             rim_color: [
                 light_rig.rim_color.x,
                 light_rig.rim_color.y,

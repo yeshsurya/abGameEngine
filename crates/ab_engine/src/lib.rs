@@ -16,6 +16,7 @@ pub mod clouds;
 pub mod cloth;
 pub mod metal;
 pub mod water;
+pub mod weather;
 
 pub mod prelude {
     pub use crate::character::{muscle_mesh, skeleton_debug_mesh, Character};
@@ -40,7 +41,7 @@ pub mod prelude {
     };
     pub use ab_physics::{
         ConvexHull, Metal, MetalFrame, MetalWorld, PhysicsWorld, RigidBody, RigidWorld, Sea, Section, Shape, Sky,
-        SkyReport, SkySetup, Sounding, Water, AirFlow, Wind,
+        SkyReport, SkySetup, Sounding, Water, AirFlow, Wind, Region, Climate, Lightning,
     };
     pub use ab_platform::{AppConfig, AppContext, Game};
     pub use ab_render::sky::{Atmosphere, CloudVolume, SkySettings};

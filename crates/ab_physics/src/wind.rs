@@ -11,9 +11,12 @@
 //!
 //! The strength along the wind, 2.5 times the friction speed, is the usual rule for flat land.
 
+use std::sync::Arc;
+
 use ab_math::{DVec3, Vec3};
 
 use crate::rigid::RigidBody;
+use crate::sky::AirMap;
 use crate::tunnel::AirFlow;
 
 /// How rough the ground is: height at which the average wind would stop, m.
@@ -46,6 +49,27 @@ struct Swirl {
     phase: f64,
 }
 
+/// Air of a [`crate::Sky`] between two of its moments, with its rising and sinking parts.
+#[derive(Clone, Debug)]
+pub struct Aloft {
+    pub past: Arc<AirMap>,
+    pub next: Arc<AirMap>,
+    /// 0 for the past moment, 1 for the next.
+    pub blend: f32,
+}
+
+impl Aloft {
+    /// Air that stays as it is.
+    pub fn still(map: AirMap) -> Self {
+        let map = Arc::new(map);
+        Self { past: map.clone(), next: map, blend: 0.0 }
+    }
+
+    pub fn at(&self, p: Vec3) -> Vec3 {
+        self.past.at(p).lerp(self.next.at(p), self.blend)
+    }
+}
+
 /// Wind over level ground at height zero.
 #[derive(Clone, Debug)]
 pub struct Wind {
@@ -59,6 +83,9 @@ pub struct Wind {
     pub gustiness: f64,
     /// Simulated air around obstacles; the wind blows into it and is replaced by it inside.
     pub flow: Option<AirFlow>,
+    /// The air of a simulated sky, which then replaces the average wind at every height; see
+    /// [`Self::follow_sky`].
+    pub aloft: Option<Aloft>,
     pub time: f64,
     /// How far the gust pattern has blown.
     carried: DVec3,
@@ -110,6 +137,7 @@ impl Wind {
             roughness,
             gustiness: 1.0,
             flow: None,
+            aloft: None,
             time: 0.0,
             carried: DVec3::ZERO,
             swirls,
@@ -149,13 +177,37 @@ impl Wind {
         self.speed = speed * law(STATION) / law(height.max(1.0));
     }
 
+    /// Takes over the air of a sky, up and down included. Speed, direction and gusts near the ground
+    /// follow it around a place.
+    pub fn follow_sky(&mut self, air: Aloft, around: DVec3) {
+        let height = f64::from(air.next.lowest());
+        let v = air.at(around.with_y(height).as_vec3());
+        self.follow(v.with_y(0.0).as_dvec3(), height);
+        self.aloft = Some(air);
+    }
+
+    /// Average wind at a point: that of the sky, slowed near the ground, or the same everywhere.
+    fn mean(&self, p: DVec3) -> DVec3 {
+        let height = p.y.max(0.0);
+        let Some(air) = &self.aloft else { return self.direction() * self.speed_at(height) };
+        let lowest = f64::from(air.next.lowest());
+        let v = air.at(p.with_y(height).as_vec3()).as_dvec3();
+        if height >= lowest {
+            return v;
+        }
+        let law = |z: f64| ((z + self.roughness) / self.roughness).ln();
+        let share = law(height) / law(lowest);
+        DVec3::new(v.x * share, v.y, v.z * share)
+    }
+
     /// Wind over open ground, leaving out [`Self::flow`].
     pub fn open(&self, p: DVec3) -> DVec3 {
         let ahead = self.direction();
         let across = DVec3::new(-ahead.z, 0.0, ahead.x);
         let height = p.y.max(0.0);
-        let mean = ahead * self.speed_at(height);
-        let strength = self.gust_strength();
+        let mean = self.mean(p);
+        // Gusts made by the ground die out within a kilometer or so.
+        let strength = self.gust_strength() * (1.0 - height / 1500.0).max(0.15);
         if strength <= 0.0 {
             return mean;
         }

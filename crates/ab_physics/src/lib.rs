@@ -6,6 +6,9 @@
 //! - [`water`]: tanks and pools of real water that splash, slosh and push things around.
 //! - [`sea`]: open sea with wind waves that things float on.
 //! - [`sky`]: air that rises, cools and makes clouds and rain.
+//! - [`region`]: a weather map whose highs and lows feed the sky; [`sun`]: day and night;
+//!   [`lightning`]: flashes and thunder.
+//! - [`wing`]: wings that let things glide.
 //! - [`wind`]: one wind for all, with gusts; [`tunnel`]: how it goes around walls.
 //! - [`air`]: what it does to bodies.
 //! - [`PhysicsWorld`]: all of it together.
@@ -16,22 +19,29 @@
 //! it is no substitute for engineering analysis.
 
 pub mod air;
+pub mod lightning;
 pub mod material;
 pub mod metal;
+pub mod region;
 pub mod rigid;
 pub mod sea;
 pub mod sky;
+pub mod sun;
 pub mod tunnel;
 pub mod water;
 pub mod wind;
+pub mod wing;
 pub mod world;
 
+pub use lightning::Lightning;
 pub use material::{Metal, ROOM_TEMPERATURE};
 pub use metal::{MetalFrame, Section};
+pub use region::{Climate, Outlook, Region};
 pub use rigid::{ConvexHull, RigidBody, RigidWorld, Shape};
 pub use sea::Sea;
-pub use sky::{Sky, SkyReport, SkySetup, Sounding};
+pub use sky::{AirMap, Sky, SkyReport, SkySetup, Sounding, Surface};
 pub use tunnel::AirFlow;
 pub use water::Water;
-pub use wind::{roughness, Wind};
+pub use wind::{roughness, Aloft, Wind};
+pub use wing::Wing;
 pub use world::{MetalWorld, PhysicsWorld};

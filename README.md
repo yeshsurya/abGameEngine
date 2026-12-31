@@ -27,9 +27,13 @@ A lightweight, cross-platform **3D code-first game engine** written in Rust (`wg
   - `material` — measured data for mild steel, 4340 alloy steel, 2024 aluminum, copper and gray cast iron (Johnson-Cook strength and fracture)
   - `Water` — incompressible water in tanks (APIC particles on a grid): it splashes, sloshes and keeps its volume, and its pressure is solved together with rigid bodies, so they float, sink, tip and get swept away by their real weight
   - `Sea` — open sea with waves set by wind speed (Pierson-Moskowitz spectrum) and floating bodies; bodies leave no wake
-  - `Sky` — a box of moving air in which clouds form by themselves: anelastic flow with an exact pressure solve, condensation and its heat, Kessler rain with evaporation and downdrafts, ground heating and wind. `Sounding` holds real skies: trade-wind cumulus (BOMEX) and thunderstorm air (Weisman & Klemp). No ice physics, lightning, tornadoes or mountains
+  - `Sky` — a box of moving air in which clouds form by themselves: anelastic flow with an exact pressure solve, condensation and its heat, Kessler rain with evaporation and downdrafts, ground heating and wind. `Sounding` holds real skies: trade-wind cumulus (BOMEX) and thunderstorm air (Weisman & Klemp). What falls through freezing air is snow; damp air that cools at night makes fog; land beside water makes a sea breeze. `steer`, `lift` and `turning` bring in the weather outside. No hail, tornadoes or mountains
   - `Wind` — one wind for a whole scene: slower near rough ground, with gusts of all sizes. `PhysicsWorld::wind` gives bodies drag, lift, tumbling, the curve of spinning balls and the lift of balloons, and bends metal bars and sheets; without it they move as in a vacuum. It can follow the wind of a `Sky`, and `Sea::change_wind` lets waves follow it
   - `AirFlow` — a box of simulated air inside a `Wind` that goes around fixed bodies: shelter behind walls, faster in gaps, swirling wakes. Moving bodies do not disturb it
+  - `Region` — a weather map of the middle latitudes on which highs, lows and jet streams form by themselves (Phillips' two-layer model). `Region::sounding` gives a `Sky` the air of any place on it. Fronts are broad bands, not sharp lines
+  - `sun` — where the sun stands by latitude, day and hour, and how much the ground warms or cools the air
+  - `Lightning` — flashes as often as the height of a storm's cloud allows, with branches, flicker and late thunder (times and loudness; no sound is played)
+  - `Wing` — lift, drag and stall for gliders and aircraft; `wing::sailplane` is a ready-made training glider. `Wind::follow_sky` lets things ride the rising air of a `Sky`
   - `PhysicsWorld` (also `MetalWorld`) — all of it together. Metal frames do not feel water yet
 - `crates/ab_render` — `wgpu` 3D renderer with instanced lit pipeline + **Human PBR Pipeline** (Cook-Torrance GGX, 4-bone GPU skinning, 2048x2048 PCF soft shadows, Pre-Integrated Skin SSS LUT, procedural pore micro-normals, parallax wet-cornea eye shader, strand hair with Marschner R/TT/TRT fiber scattering and volumetric self-shadowing, 4x MSAA with alpha-to-coverage, studio IBL, and ACES tone mapping)
   - `sky` — `Atmosphere` (sky and sun color from air and haze scattering, and matching lights), volumetric clouds with self-shadowing, rain shafts and cloud shadows on meshes, and an endless ground. Clouds are always behind meshes
@@ -37,6 +41,7 @@ A lightweight, cross-platform **3D code-first game engine** written in Rust (`wg
 - `crates/ab_engine` — Public SDK facade (`use ab_engine::prelude::*;`)
   - `metal_mesh` and `shape_mesh` draw metal frames and rigid shapes; `HumanMaterial::metal` makes them glow by temperature
   - `LiveSky` runs a `Sky` on its own thread, faster than life, and feeds it to the renderer; `cloud_volume` packs one by hand
+  - `weather` — reads forecasts of Open-Meteo into the air over a place (`Forecast`), asks for them if the feature `live-weather` is on and the game calls `LiveWeather::ask`, and draws rain, snow and lightning. Weather data by [Open-Meteo.com](https://open-meteo.com), CC BY 4.0; their free service is for non-commercial use only
   - `water_mesh` and `sea_mesh` draw water surfaces with `HumanMaterial::water` (Fresnel reflection, tint by depth, foam); submit them last
   - `Character::from_gltf` turns a rigged `.glb` of any joint count into a playable skeleton, clips and render parts; `skeleton_debug_mesh` draws the bones and `muscle_mesh` the muscles, colored by activation and bulging as they shorten
 - `crates/ab_cli` — Developer CLI (`ab doctor`, `ab new`, `ab run desktop`, `ab dev web`, `ab build android`)
@@ -49,6 +54,7 @@ A lightweight, cross-platform **3D code-first game engine** written in Rust (`wg
 - `games/cloud_lab` — Four skies that make their own clouds: fair-weather cumulus, a thunderstorm, an overcast layer, and one cloud from start to end
 - `games/wind_lab` — Four windy scenes: things falling side by side, flags with a rope and a metal sign, a street that blocks and funnels the wind, and a boat below a storm that makes its own wind and waves
 - `games/gravity_lab` — Four scenes: one throw in five gravities, a scale that reads newtons, a small planet with moons, and masses that pull each other together
+- `games/weather_lab` — Five scenes: a summer day with a glider in rising air, a weather map, one place on that map with its rain and snow, a forecast for a real place, and a thunderstorm
 - `templates/web` — Responsive WebAssembly HTML/CSS shell
 - `templates/android` — Android Studio Gradle template
 
@@ -86,6 +92,9 @@ cargo run -p ab_cli -- run --game wind_lab --release
 # Run the gravity lab (1-4 scene, Space act, W world on the scale, R restart)
 cargo run -p ab_cli -- run --game gravity_lab --release
 
+# Run the weather lab (1-5 scene, Up/Down time, W winter, P place, Enter get its forecast, Space act, R restart)
+cargo run -p ab_cli -- run --game weather_lab --release
+
 # Render the showcase to a PNG without opening a window (args: file yaw pitch distance lighting)
 cargo run --release -p human_showcase --example capture -- shot.png 0.6 0.1 1.2 golden
 
@@ -108,4 +117,6 @@ Muscle parameters and attachment paths in `crates/ab_animation/src/muscle_data.r
 - Estimates in the sky: the overcast sounding, raindrop and snowflake sizes for drawing, light scattered many times, and detail finer than the grid, which is added only for looks
 - Gravity: surface values from NASA's planetary fact sheet. Tests compare falling times, a round orbit and floating depth with the formulas
 - Wind: roughness of land after Davenport and Wieringa; gust shares of IEC 61400-1 with von Karman's spectrum; drag coefficients from Hoerner and NASA; lift of spinning balls from Sawicki, Hubbard & Stronge. Tests compare with falling speeds of sports balls (Clanet 2015), the sheltered length behind a cube (Hearst et al. 2016) and the rhythm of swirls behind a square post
+- Weather: map after Phillips (1954); snow in the manner of Dudhia (1989); flash rates from Price & Rind (1992, 1993) and Michalon et al. (1999); fog and visibility from Kunkel (1984); glider sized like the ASK 21. Tests compare with the growth rate of theory, usual ranges of pressure, jets and sea breezes, and the glider's published glide
+- Estimates in the weather: snow's fall speed and growth, melting, heat of the ground, how storms use up the contrast that feeds them, shape and flicker of lightning, the glider's inertia and drag. `weather_sample.json` is made up, not measured
 - Estimates in the wind: how pressure on slanted plates and the turning of tumbling sheets depend on angle and spin, and drag of many-sided round bodies

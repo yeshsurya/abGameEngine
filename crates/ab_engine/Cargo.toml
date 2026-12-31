@@ -15,3 +15,16 @@ ab_physics.workspace = true
 ab_render.workspace = true
 ab_platform.workspace = true
 log.workspace = true
+serde_json.workspace = true
+
+[features]
+# Lets `weather::LiveWeather` ask a weather service over the internet.
+live-weather = ["dep:ureq", "dep:web-sys", "dep:wasm-bindgen-futures", "dep:wasm-bindgen"]
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ureq = { workspace = true, optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+web-sys = { workspace = true, optional = true, features = ["Window", "Response"] }
+wasm-bindgen-futures = { workspace = true, optional = true }
+wasm-bindgen = { workspace = true, optional = true }
