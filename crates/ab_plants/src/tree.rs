@@ -11,8 +11,8 @@
 //! already saw, with an exponent a little above two as measured trees show. Dead branches leave
 //! their wood behind in the stem.
 //!
-//! Wood is meant to match fresh ("green") wood in the Wood Handbook of the US Forest Service. The
-//! spruce was checked against it; oak and birch are from memory.
+//! Fresh ("green") wood of oak, birch and spruce is as strong and stiff as the Wood Handbook of the US Forest
+//! Service says; apple is an estimate.
 //! Shapes of the species (angles, shoot lengths, how strongly the leader rules) are estimates.
 
 use ab_math::{Quat, Vec3};
@@ -99,7 +99,7 @@ impl Species {
     };
     /// Low and round, on a short stem.
     pub const APPLE: Self = Self {
-        wood: Wood { density: 950.0, stiffness: 8.8e9, strength: 60.0e6 },
+        wood: Wood { density: 950.0, stiffness: 7.2e9, strength: 51.0e6 },
         conifer: false,
         leader: 0.47,
         vigor: 1.30,
@@ -133,6 +133,22 @@ impl Species {
         pipe: 2.15,
         longest: 2,
     };
+}
+
+impl Species {
+    /// Its wood when cut: boards, logs and what falls off.
+    pub fn timber(&self) -> ab_physics::Wood {
+        use ab_physics::wood;
+        if self.conifer {
+            wood::SPRUCE
+        } else if *self == Self::BIRCH {
+            wood::BIRCH
+        } else if *self == Self::APPLE {
+            wood::APPLE
+        } else {
+            wood::OAK
+        }
+    }
 }
 
 const NONE: u32 = u32::MAX;

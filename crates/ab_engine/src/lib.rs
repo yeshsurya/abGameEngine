@@ -17,6 +17,7 @@ pub mod clouds;
 pub mod cloth;
 pub mod metal;
 pub mod plants;
+pub mod timber;
 pub mod water;
 pub mod weather;
 
@@ -25,6 +26,7 @@ pub mod prelude {
     pub use crate::cloth::cloth_mesh;
     pub use crate::clouds::{cloud_volume, LiveSky};
     pub use crate::metal::{metal_mesh, shape_mesh};
+    pub use crate::timber::{beam_mesh, fire_mesh, timber_draw, timber_look, timber_mesh};
     pub use crate::water::{sea_mesh, water_mesh};
     pub use ab_animation::{
         AnimationClip, AnimationPlayer, BmiClass, BodyComposition, BodyProfile, Drive, FacialExpression, FacialRig, FaceLandmarks, HumanBone,
@@ -43,9 +45,9 @@ pub mod prelude {
     };
     pub use ab_physics::{
         ConvexHull, Metal, MetalFrame, MetalWorld, PhysicsWorld, RigidBody, RigidWorld, Sea, Section, Shape, Sky,
-        SkyReport, SkySetup, Sounding, Water, AirFlow, Wind, Region, Climate, Lightning,
+        SkyReport, SkySetup, Sounding, Water, AirFlow, Wind, Region, Climate, Lightning, Fire, Timber, Wood,
     };
-    pub use ab_plants::{Life, Meadow, Seasons, Species, Sward, Sway, Tree, TreeSeason};
+    pub use ab_plants::{Life, Meadow, Seasons, Species, Sward, Sway, Tree, TreeSeason, GrassFire, TreeFire};
     pub use ab_platform::{AppConfig, AppContext, Game};
     pub use ab_render::sky::{Atmosphere, CloudVolume, SkySettings};
 

@@ -158,6 +158,7 @@ fn fs_leaf(in: PlantOutput) -> @location(0) vec4<f32> {
     let sky = mix(scene.ambient_ground.rgb, scene.ambient_sky.rgb, n.y * 0.5 + 0.5);
     let below = mix(scene.ambient_ground.rgb, scene.ambient_sky.rgb, -n.y * 0.5 + 0.5);
     lit += (in.color * sky + through * below * 0.8) * in.open.y;
+    lit += in.color * (fire_light(in.world_pos, n) + 0.5 * fire_light(in.world_pos, -n));
     // Wax on the leaf mirrors the sun and the sky.
     let shine = cook_torrance_spec(n, v, l, clamp(obj.pbr_params.x, 0.2, 1.0), vec3<f32>(0.04));
     lit += min(shine, vec3<f32>(1.5)) * sun * max(facing, 0.0) * 0.6;
@@ -194,5 +195,5 @@ fn fs_matte(in: VertexOutput) -> @location(0) vec4<f32> {
     }
     let sun = scene.key_color.rgb * scene.key_color.w * sun_past_shadows(in.shadow_coord, in.world_pos, 0.0016);
     let sky = mix(scene.ambient_ground.rgb, scene.ambient_sky.rgb, n.y * 0.5 + 0.5);
-    return finish(color * (sun * max(dot(n, l), 0.0) / PI + sky * obj.extra_params.x), in.world_pos);
+    return finish(color * (sun * max(dot(n, l), 0.0) / PI + sky * obj.extra_params.x + fire_light(in.world_pos, n)), in.world_pos);
 }

@@ -26,6 +26,8 @@ pub enum MetalKind {
     Aluminum,
     Copper,
     CastIron,
+    /// See [`crate::wood`].
+    Wood,
 }
 
 /// How a metal gives way.
@@ -247,6 +249,9 @@ impl Metal {
             (Copper, b) | (b, Copper) if steel(b) => 0.36,
             (CastIron, b) | (b, CastIron) if steel(b) => 0.23,
             (Copper, CastIron) | (CastIron, Copper) => 0.29,
+            // Dry, sawn wood; tables give 0.3 to 0.5 for both.
+            (Wood, Wood) => 0.45,
+            (Wood, _) | (_, Wood) => 0.40,
             // Clean pairs of soft metals seize; tables disagree (estimate).
             _ => 0.8,
         }

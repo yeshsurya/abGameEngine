@@ -1,6 +1,8 @@
 //! `ab_physics` — rigid bodies and metal that bends, dents, breaks, heats and melts.
 //!
 //! - [`material`]: measured properties of real metals.
+//! - [`wood`]: kinds of wood, and pieces that bend, snap, soak, dry and char.
+//! - [`fire`]: flames, embers and sparks on wood.
 //! - [`rigid`]: boxes, spheres, capsules and convex hulls that collide, stack, slide and roll.
 //! - [`metal`]: bars, tubes, frames and sheets that flex, stay bent and break.
 //! - [`water`]: tanks and pools of real water that splash, slosh and push things around.
@@ -19,6 +21,7 @@
 //! it is no substitute for engineering analysis.
 
 pub mod air;
+pub mod fire;
 pub mod lightning;
 pub mod material;
 pub mod metal;
@@ -31,8 +34,10 @@ pub mod tunnel;
 pub mod water;
 pub mod wind;
 pub mod wing;
+pub mod wood;
 pub mod world;
 
+pub use fire::Fire;
 pub use lightning::Lightning;
 pub use material::{Metal, ROOM_TEMPERATURE};
 pub use metal::{MetalFrame, Section};
@@ -44,4 +49,5 @@ pub use tunnel::AirFlow;
 pub use water::Water;
 pub use wind::{roughness, Aloft, Wind};
 pub use wing::Wing;
+pub use wood::{Timber, Wood};
 pub use world::{MetalWorld, PhysicsWorld};

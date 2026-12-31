@@ -83,6 +83,10 @@ pub enum ShaderMode {
     Leaves = 10,
     /// Bark or soil: rough and without shine.
     Matte = 11,
+    /// Wood with its grain, which gets wet, chars and glows; see `fire.wgsl`.
+    Wood = 12,
+    /// Flames, smoke and sparks. Light is added, so submit them last; they cast no shadows.
+    Fire = 13,
 }
 
 /// Physically-based material parameters for human skin, eyes, hair, and standard props/clothing.
@@ -245,6 +249,26 @@ impl HumanMaterial {
         Self { shader_mode: ShaderMode::Matte, metallic: 1.0, ao_strength: open, ..Self::standard([color[0], color[1], color[2], 1.0]) }
     }
 
+    /// Wood: how charred and how wet it is, 0..1 each, temperature of its surface, K, a number that makes its grain
+    /// differ from that of others, and time, s.
+    pub fn wood(color: [f32; 3], charred: f32, wet: f32, temperature: f32, seed: f32, time: f32) -> Self {
+        Self {
+            shader_mode: ShaderMode::Wood,
+            roughness: 0.62,
+            metallic: charred,
+            sss_strength: wet,
+            sss_color: [temperature / 1000.0, seed, 0.0],
+            ao_strength: 0.9,
+            curvature_scale: time % 1000.0,
+            ..Self::standard([color[0], color[1], color[2], 1.0])
+        }
+    }
+
+    /// Flames, smoke and sparks; `smoke` is how much light smoke throws back.
+    pub fn fire(smoke: [f32; 3], time: f32) -> Self {
+        Self { shader_mode: ShaderMode::Fire, ao_strength: time % 1000.0, ..Self::standard([smoke[0], smoke[1], smoke[2], 1.0]) }
+    }
+
     /// Standard Cook-Torrance GGX PBR material preset (clothing, props, studio floor).
     pub fn standard(color: [f32; 4]) -> Self {
         Self {
@@ -286,6 +310,9 @@ pub struct HumanLightRig {
     /// Light lost to fog per meter, for solid meshes and skin; 0 for clear air. Give the sky the same
     /// with `SkySettings::fog`. Water and hair strands do not fade.
     pub fog: f32,
+    /// Place of a fire that lights things around it, and how strongly: 1 lights a white wall one meter away about
+    /// a third as brightly as the sun does. 0 for none. It casts no shadows.
+    pub fire: [f32; 4],
 }
 
 const DEFAULT_SHADOW_FOCUS: Vec3 = Vec3::new(0.0, 0.95, 0.0);
@@ -316,6 +343,7 @@ impl HumanLightRig {
             shadow_focus: DEFAULT_SHADOW_FOCUS,
             shadow_extent: DEFAULT_SHADOW_EXTENT,
             fog: 0.0,
+            fire: [0.0; 4],
         }
     }
 
@@ -337,6 +365,7 @@ impl HumanLightRig {
             shadow_focus: DEFAULT_SHADOW_FOCUS,
             shadow_extent: DEFAULT_SHADOW_EXTENT,
             fog: 0.0,
+            fire: [0.0; 4],
         }
     }
 
@@ -358,6 +387,7 @@ impl HumanLightRig {
             shadow_focus: DEFAULT_SHADOW_FOCUS,
             shadow_extent: DEFAULT_SHADOW_EXTENT,
             fog: 0.0,
+            fire: [0.0; 4],
         }
     }
 
@@ -420,6 +450,7 @@ struct SceneUniform {
     ambient_sky: [f32; 4],
     ambient_ground: [f32; 4],
     cloud_shadow: [f32; 4],
+    fire: [f32; 4],
 }
 
 #[repr(C)]
@@ -492,6 +523,8 @@ pub struct HumanPbrPipeline {
     solid_pipeline: wgpu::RenderPipeline,
     water_pipeline: wgpu::RenderPipeline,
     leaf_shadow_pipeline: wgpu::RenderPipeline,
+    wood_pipeline: wgpu::RenderPipeline,
+    fire_pipeline: wgpu::RenderPipeline,
     grass_pipeline: wgpu::RenderPipeline,
     leaf_pipeline: wgpu::RenderPipeline,
     matte_pipeline: wgpu::RenderPipeline,
@@ -916,7 +949,8 @@ impl HumanPbrPipeline {
                     include_str!("shaders/hair_strands.wgsl"),
                     include_str!("shaders/debug_overlay.wgsl"),
                     include_str!("shaders/water.wgsl"),
-                    include_str!("shaders/plants.wgsl")
+                    include_str!("shaders/plants.wgsl"),
+                    include_str!("shaders/fire.wgsl")
                 )
                 .into(),
             ),
@@ -960,7 +994,8 @@ impl HumanPbrPipeline {
             },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: depth_format,
-                depth_write_enabled: true,
+                // Flames hide nothing.
+                depth_write_enabled: vs != "vs_fire",
                 depth_compare,
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
@@ -1027,7 +1062,20 @@ impl HumanPbrPipeline {
         let leaf_pipeline = plant_pipeline("leaf_pipeline", "vs_leaf", "fs_leaf", None);
         let matte_pipeline = plant_pipeline("matte_pipeline", "vs_main", "fs_matte", Some(wgpu::Face::Back));
 
+        let wood_pipeline = plant_pipeline("wood_pipeline", "vs_main", "fs_wood", Some(wgpu::Face::Back));
+        let fire_pipeline = make_scene_pipeline(
+            "fire_pipeline",
+            "vs_fire",
+            "fs_fire",
+            None,
+            Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            false,
+            wgpu::CompareFunction::Less,
+        );
+
         Self {
+            wood_pipeline,
+            fire_pipeline,
             leaf_shadow_pipeline,
             grass_pipeline,
             leaf_pipeline,
@@ -1195,6 +1243,7 @@ impl HumanPbrPipeline {
                 pixel_scale,
             ],
             cloud_shadow: self.cloud_shadow.1,
+            fire: light_rig.fire,
         };
         queue.write_buffer(
             &self.scene_uniform_buffer,
@@ -1241,7 +1290,7 @@ impl HumanPbrPipeline {
             // Strands are stored in random order, so half of them is an even subset. They are
             // drawn at double width, which keeps the volume's density for half the cost.
             let (pipeline, num_indices) = match draw.material.shader_mode {
-                ShaderMode::DebugOverlay | ShaderMode::Water | ShaderMode::Grass => continue,
+                ShaderMode::DebugOverlay | ShaderMode::Water | ShaderMode::Grass | ShaderMode::Fire => continue,
                 ShaderMode::Leaves => (&self.leaf_shadow_pipeline, mesh.num_indices),
                 ShaderMode::HairStrands => (
                     &self.hair_shadow_pipeline,
@@ -1283,6 +1332,8 @@ impl HumanPbrPipeline {
                 ShaderMode::Grass => &self.grass_pipeline,
                 ShaderMode::Leaves => &self.leaf_pipeline,
                 ShaderMode::Matte => &self.matte_pipeline,
+                ShaderMode::Wood => &self.wood_pipeline,
+                ShaderMode::Fire => &self.fire_pipeline,
                 _ => &self.scene_pipeline,
             });
             pass.set_bind_group(1, &slot.bind_group, &[]);
@@ -1393,7 +1444,7 @@ mod tests {
     #[test]
     fn uniform_and_vertex_layouts_match_wgsl_alignment() {
         assert_eq!(std::mem::size_of::<SkinnedVertex>(), 80);
-        assert_eq!(std::mem::size_of::<SceneUniform>(), 288);
+        assert_eq!(std::mem::size_of::<SceneUniform>(), 304);
         assert_eq!(std::mem::size_of::<ObjectUniform>(), 128 + MAX_BONES * 64);
         assert!(std::mem::size_of::<ObjectUniform>() <= 16_384);
     }

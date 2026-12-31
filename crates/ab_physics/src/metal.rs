@@ -402,6 +402,24 @@ impl MetalFrame {
         (first..self.nodes.len()).collect()
     }
 
+    /// Changes the stuff and outline of all bars, and with them the weight of the nodes; used for wood
+    /// that soaks or burns.
+    pub fn reshape(&mut self, stuff: Metal, section: Section) {
+        self.metal = stuff;
+        for n in &mut self.nodes {
+            (n.mass, n.inertia, n.radius) = (0.0, 0.0, section.reach[0].min(section.reach[1]));
+        }
+        for e in &mut self.elements {
+            e.section = section;
+            let mass = stuff.density * section.area * section.share * e.length;
+            for i in e.nodes {
+                self.nodes[i].mass += mass / 2.0;
+                self.nodes[i].inertia += mass * e.length * e.length / 24.0;
+            }
+        }
+        self.wake();
+    }
+
     /// Clamps a node: it can neither move nor turn.
     pub fn clamp(&mut self, node: usize) {
         self.nodes[node].hold = Hold { position: true, rotation: true };

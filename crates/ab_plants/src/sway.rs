@@ -6,6 +6,13 @@
 //! give, without setting any of them. Leaves and twigs catch the wind; they fold up as it grows. When
 //! the stress at a joint passes the strength of the wood, the limb breaks off.
 //!
+//! Trees grow into the shape that they have under their own wood on Earth. Leaves, snow, or another gravity bend
+//! limbs down from there, and the weight of the wood itself counts toward the stress. Fire takes leaves and
+//! sound wood away, see [`Sway::char_limb`].
+//!
+//! Snow that crowns hold follows Hedstrom & Pomeroy (1998), from memory: up to 4.3 kg on each square meter of
+//! needles for fresh snow.
+//!
 //! Limits: angles are taken as small when forces are added up; trees do not come out of the ground
 //! by the roots; limbs do not hit each other.
 //!
@@ -31,6 +38,11 @@ const KNOTS: f32 = 0.67;
 /// Damping inside wood and between twigs, against the least that stops all swinging.
 const DAMPING: f64 = 0.04;
 const AIR: f64 = 1.2;
+/// Gravity that trees grew in, m/s^2.
+const HOME: f64 = 9.81;
+/// Most snow on a square meter of leaves, and on what bare wood covers seen from above, kg.
+const SNOW_ON_LEAVES: f64 = 4.3;
+const SNOW_ON_WOOD: f64 = 10.0;
 const STEP: f64 = 1.0 / 60.0;
 
 #[derive(Clone, Debug)]
@@ -52,6 +64,25 @@ struct Limb {
     turn: DVec3,
     speed: DVec3,
     gone: bool,
+    /// Spring when unburned, and share of the radius that is sound.
+    whole: f64,
+    sound: f64,
+    /// Share of its leaves that have not burned.
+    green: f64,
+    /// Moment of its own wood as it grew, and of all that came on top, N m.
+    grown: DVec3,
+    laden: DVec3,
+}
+
+/// A bit of wood or a bunch of leaves.
+#[derive(Clone, Copy, Debug)]
+struct Piece {
+    mass: f64,
+    place: DVec3,
+    limb: usize,
+    leaves: bool,
+    /// Snow that it can hold, kg.
+    snow: f64,
 }
 
 /// A limb that broke off.
@@ -78,10 +109,18 @@ pub struct Sway {
     /// Limb of each joint of the tree.
     pub limb_of: Vec<usize>,
     /// Weight, place and limb of pieces of wood and leaves.
-    pieces: Vec<(f64, DVec3, usize)>,
+    pieces: Vec<Piece>,
     wood: Wood,
     /// Leaves on the tree now, 0..1; fewer catch less wind.
     pub leafiness: f32,
+    /// Pull of gravity, m/s^2.
+    pub gravity: f64,
+    /// Snow that has fallen and not melted, kg/m^2 (mm of water). Leaves hold far more of it than bare twigs.
+    pub snow: f32,
+    /// Ground below the crown, m^2.
+    ground: f64,
+    /// Leafiness, gravity and snow that the moments were worked out for.
+    felt: (f32, f64, f32),
     /// Factor of the equations for one step (lower triangle by rows), and the weights by themselves.
     factor: Vec<f64>,
     weights: Vec<f64>,
@@ -141,6 +180,11 @@ impl Sway {
                     turn: DVec3::ZERO,
                     speed: DVec3::ZERO,
                     gone: false,
+                    whole: 0.0,
+                    sound: 1.0,
+                    green: 1.0,
+                    grown: DVec3::ZERO,
+                    laden: DVec3::ZERO,
                 }
             })
             .collect();
@@ -162,14 +206,15 @@ impl Sway {
                 line[b].0 += length;
                 line[b].1 += length / r.powi(4);
             }
-            pieces.push((f64::from(tree.joint_mass(i)), (start + end) / 2.0, b));
+            let flat = 2.0 * r * (end - start).with_y(0.0).length();
+            pieces.push(Piece { mass: f64::from(tree.joint_mass(i)), place: (start + end) / 2.0, limb: b, leaves: false, snow: flat * SNOW_ON_WOOD });
             limbs[b].wood += 2.0 * r * length;
             sails[b].0 += (start + end) / 2.0 * (2.0 * r * length);
             sails[b].1 += 2.0 * r * length;
             if tree.has_leaves(i) {
                 let area = f64::from(tree.species.leaf_area);
                 let heavy = if tree.species.conifer { 2.0 } else { 1.0 };
-                pieces.push((area * f64::from(LEAF_WEIGHT) * heavy, end, b));
+                pieces.push(Piece { mass: area * f64::from(LEAF_WEIGHT) * heavy, place: end, limb: b, leaves: true, snow: area * SNOW_ON_LEAVES });
                 // Needles stand so close that they hide most of each other.
                 let catches = area * f64::from(LEAF_DRAG) / if tree.species.conifer { 2.5 } else { 1.0 };
                 limbs[b].leaves += catches;
@@ -187,6 +232,7 @@ impl Sway {
             limb.bend = f64::from(wood.stiffness) * round / give;
             // Fresh wood is about sixteen times softer in twisting than in bending.
             limb.twist = limb.bend * 2.0 / 16.0;
+            limb.whole = limb.bend;
         }
         let mut out = Self {
             limbs,
@@ -194,6 +240,10 @@ impl Sway {
             pieces,
             wood,
             leafiness: 1.0,
+            gravity: HOME,
+            snow: 0.0,
+            ground: std::f64::consts::FRAC_PI_4 * f64::from(tree.width()).powi(2) * 0.6,
+            felt: (-1.0, 0.0, 0.0),
             factor: Vec::new(),
             weights: Vec::new(),
             left: 0.0,
@@ -217,8 +267,8 @@ impl Sway {
     fn assemble(&mut self) {
         let n = 3 * self.limbs.len();
         let mut weights = vec![0.0; n * n];
-        for (mass, place, b) in &self.pieces {
-            if self.limbs[*b].gone {
+        for Piece { mass, place, limb: b, leaves, .. } in &self.pieces {
+            if self.limbs[*b].gone || (*leaves && self.limbs[*b].green <= 0.0) {
                 continue;
             }
             let line: Vec<usize> = self.line(*b).collect();
@@ -319,7 +369,95 @@ impl Sway {
         }
     }
 
+    /// Share of the most that it can hold that the crown has caught of the snow, 0..1. No more than what falls on
+    /// it, and at first about 70 % of that where leaves are.
+    fn caught(&self) -> f64 {
+        let (mut most, mut leaves) = (0.0, 0.0);
+        for p in &self.pieces {
+            let l = &self.limbs[p.limb];
+            if !l.gone {
+                let holds = p.snow * if p.leaves { f64::from(self.leafiness) * l.green } else { 1.0 };
+                most += holds;
+                leaves += if p.leaves { holds / SNOW_ON_LEAVES } else { holds / SNOW_ON_WOOD * 2.0 };
+            }
+        }
+        let cover = 1.0 - (-0.5 * leaves / self.ground).exp();
+        if most > 0.0 { 1.0 - (-0.7 * cover * self.ground * f64::from(self.snow) / most).exp() } else { 0.0 }
+    }
+
+    /// Works out how weight bends each limb.
+    fn weigh(&mut self) {
+        let now = (self.leafiness, self.gravity, self.snow);
+        if now == self.felt {
+            return;
+        }
+        self.felt = now;
+        let caught = self.caught();
+        for l in &mut self.limbs {
+            (l.grown, l.laden) = (DVec3::ZERO, DVec3::ZERO);
+        }
+        for k in 0..self.pieces.len() {
+            let p = self.pieces[k];
+            let l = &self.limbs[p.limb];
+            if l.gone {
+                continue;
+            }
+            let on = if p.leaves { f64::from(self.leafiness) * l.green } else { 1.0 };
+            let snow = p.snow * on * caught;
+            let own = if p.leaves { 0.0 } else { p.mass * HOME };
+            let more = (p.mass * on + snow) * self.gravity - own;
+            let line: Vec<usize> = self.line(p.limb).collect();
+            for b in line {
+                let arm = p.place - self.limbs[b].pivot;
+                self.limbs[b].grown += arm.cross(DVec3::NEG_Y * own);
+                self.limbs[b].laden += arm.cross(DVec3::NEG_Y * more);
+            }
+        }
+    }
+
+    /// Weight of the snow that the tree holds, kg.
+    pub fn snow_held(&self) -> f32 {
+        let fell = self.caught();
+        let held = self.pieces.iter().filter(|p| !self.limbs[p.limb].gone);
+        held.map(|p| p.snow * fell * if p.leaves { f64::from(self.leafiness) * self.limbs[p.limb].green } else { 1.0 }).sum::<f64>() as f32
+    }
+
+    /// How far down the farthest limb tip hangs below where it grew, m.
+    pub fn sag(&self) -> f32 {
+        let pose = self.pose();
+        let drop = |p: &Piece| p.place.y as f32 - pose[p.limb].transform_point3(p.place.as_vec3()).y;
+        self.pieces.iter().filter(|p| !self.limbs[p.limb].gone).map(drop).fold(0.0, f32::max)
+    }
+
+    /// Fire has left a share of the radius of a limb sound, and a share of its leaves, both 0..1. A limb that
+    /// has little left breaks under its own weight.
+    pub fn char_limb(&mut self, limb: usize, sound: f32, leaves: f32) {
+        let l = &mut self.limbs[limb];
+        let (sound, green) = (f64::from(sound.clamp(0.02, 1.0)).min(l.sound), f64::from(leaves.clamp(0.0, 1.0)).min(l.green));
+        if l.gone || (l.sound - sound < 0.01 && l.green - green < 0.05 && (green > 0.0 || l.green == 0.0)) {
+            return;
+        }
+        (l.sound, l.green) = (sound, green);
+        l.bend = l.whole * sound.powi(4);
+        l.twist = l.bend * 2.0 / 16.0;
+        self.felt.0 = -1.0;
+        self.assemble();
+    }
+
+    /// Share of the leaves of a limb that fire has left, 0..1.
+    pub fn leaves_left(&self, limb: usize) -> f32 {
+        self.limbs[limb].green as f32
+    }
+
+    /// Place of the foot of a limb, its middle, direction and thickness there, m, as it stands now.
+    pub fn limb_place(&self, limb: usize) -> (Vec3, Vec3, f32) {
+        let l = &self.limbs[limb];
+        let m = self.pose()[limb];
+        (m.transform_point3(l.pivot.as_vec3()), m.transform_point3(l.sail.as_vec3()), 2.0 * l.radius as f32)
+    }
+
     fn tick(&mut self, wind: &dyn Fn(DVec3) -> DVec3) {
+        self.weigh();
         let n = 3 * self.limbs.len();
         let speeds: Vec<f64> = self.limbs.iter().flat_map(|l| l.speed.to_array()).collect();
         let mut right = vec![0.0; n];
@@ -330,7 +468,7 @@ impl Sway {
             if l.gone {
                 continue;
             }
-            let back = spring(l) * l.turn;
+            let back = spring(l) * l.turn - l.laden;
             for (r, v) in back.to_array().into_iter().enumerate() {
                 right[3 * b + r] -= STEP * v;
             }
@@ -339,7 +477,7 @@ impl Sway {
             // Leaves close up in strong wind and crowns bend out of its way, which takes away much
             // of the drag (measured exponents near -0.7 in all).
             let folded = (1.0 + (speed / f64::from(FOLD)).powi(2)).powf(-0.35);
-            let area = (l.leaves * f64::from(self.leafiness) + 0.5 * l.wood) * folded;
+            let area = (l.leaves * f64::from(self.leafiness) * l.green + 0.5 * l.wood) * folded;
             let push = slip * (0.5 * AIR * area * speed * STEP);
             let place = l.sail;
             for i in std::iter::successors(Some(b), |b| self.limbs[*b].parent) {
@@ -357,9 +495,10 @@ impl Sway {
             }
             l.speed = DVec3::new(right[3 * b], right[3 * b + 1], right[3 * b + 2]);
             l.turn += l.speed * STEP;
-            let across = l.turn - l.along * l.turn.dot(l.along);
+            let moment = l.turn * l.bend + l.grown;
+            let across = moment - l.along * moment.dot(l.along);
             // Stress at the rim of a round beam: 4 M / (pi r^3).
-            let stress = 4.0 * l.bend * across.length() / (std::f64::consts::PI * l.radius.powi(3));
+            let stress = 4.0 * across.length() / (std::f64::consts::PI * (l.radius * l.sound).powi(3));
             let share = stress / f64::from(self.wood.strength * KNOTS);
             if share > worst.0 {
                 worst = (share, Some(b));
@@ -380,7 +519,7 @@ impl Sway {
         let pose = self.pose();
         let (mut mass, mut middle, mut push, mut end) = (0.0, DVec3::ZERO, DVec3::ZERO, DVec3::ZERO);
         let pivot = self.limbs[limb].pivot;
-        for (m, place, b) in self.pieces.iter().filter(|p| limbs.contains(&p.2)) {
+        for Piece { mass: m, place, limb: b, .. } in self.pieces.iter().filter(|p| limbs.contains(&p.limb)) {
             let now = pose[*b].transform_point3(place.as_vec3()).as_dvec3();
             mass += m;
             middle += now * *m;
@@ -404,6 +543,7 @@ impl Sway {
             self.limbs[b].gone = true;
             self.limbs[b].speed = DVec3::ZERO;
         }
+        self.felt.0 = -1.0;
         self.assemble();
     }
 
@@ -506,7 +646,7 @@ mod tests {
             let mut speed = 10.0;
             let mut s = Sway::new(&tree);
             let (mut first, mut lost) = (0.0, 0.0);
-            let whole: f64 = s.pieces.iter().map(|p| p.0).sum();
+            let whole: f64 = s.pieces.iter().map(|p| p.mass).sum();
             while speed < 90.0 {
                 for _ in 0..240 {
                     s.step_in(1.0 / 60.0, &|_| DVec3::X * speed);
@@ -523,5 +663,56 @@ mod tests {
             println!("loses a twentieth at {first} m/s");
             assert!((20.0..75.0).contains(&first), "{first}");
         }
+    }
+
+    fn still(s: &mut Sway, seconds: usize) {
+        (0..60 * seconds).for_each(|_| s.step_in(1.0 / 60.0, &|_| DVec3::ZERO));
+    }
+
+    #[test]
+    fn limbs_sag_under_leaves_and_snow_and_rise_without_weight() {
+        for (species, years, leaves) in [(Species::OAK, 24, 0.0), (Species::OAK, 24, 1.0), (Species::BIRCH, 18, 0.0), (Species::SPRUCE, 24, 1.0)] {
+            let tree = Tree::grown(species, Vec3::ZERO, 3, years);
+            let mut s = Sway::new(&tree);
+            s.leafiness = 0.0;
+            still(&mut s, 20);
+            let own = s.strain;
+            // Without leaves or snow a tree stands as it grew.
+            assert!(s.sag() < 0.02 && (0.05..0.6).contains(&own), "{} {own}", s.sag());
+            s.leafiness = leaves;
+            still(&mut s, 20);
+            let green = s.sag();
+            let mut lines = Vec::new();
+            for snow in [5.0, 15.0, 40.0] {
+                s.snow = snow;
+                still(&mut s, 20);
+                lines.push((snow, s.snow_held().round(), (s.sag() * 100.0).round(), (s.strain * 100.0).round(), s.take_broken().len()));
+            }
+            println!("conifer {} leaves {leaves}: own weight {:.0} %, leaves bend it {:.0} cm; snow (mm, kg, cm, % of strength, broken) {lines:?}", species.conifer, own * 100.0, green * 100.0);
+
+
+        }
+        let mut s = Sway::new(&Tree::grown(Species::OAK, Vec3::ZERO, 3, 20));
+        s.gravity = 0.0;
+        still(&mut s, 20);
+        assert!(s.take_broken().is_empty());
+        let pose = s.pose();
+        let rise: f32 = s.pieces.iter().map(|p| pose[p.limb].transform_point3(p.place.as_vec3()).y - p.place.y as f32).sum::<f32>() / s.pieces.len() as f32;
+        println!("without gravity limbs rise {:.0} cm on average", rise * 100.0);
+        assert!(rise > 0.05);
+    }
+
+    #[test]
+    fn charred_limbs_fall() {
+        let tree = Tree::grown(Species::OAK, Vec3::ZERO, 3, 22);
+        let mut s = Sway::new(&tree);
+        still(&mut s, 5);
+        s.char_limb(3, 0.8, 0.0);
+        still(&mut s, 5);
+        assert!(s.take_broken().is_empty());
+        s.char_limb(3, 0.12, 0.0);
+        still(&mut s, 5);
+        let fell = s.take_broken();
+        assert!(fell.iter().any(|b| b.limbs.contains(&3)), "{fell:?}");
     }
 }

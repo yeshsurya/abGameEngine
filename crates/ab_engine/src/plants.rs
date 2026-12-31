@@ -323,6 +323,32 @@ impl TreeMeshes {
         self.with_bones(bones, model, season, evergreen, flutter, time)
     }
 
+    /// Draws a tree that burns, has burned or carries snow:
+    /// `black` how charred the bark is and `white` how much snow lies on all, 0..1 each.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draws_worn(&self, sway: &Sway, model: Mat4, season: &TreeSeason, evergreen: bool, flutter: f32, time: f32, black: f32, white: f32) -> Vec<HumanDrawCall> {
+        let mut out = self.draws(sway, model, season, evergreen, flutter, time);
+        let mix = |c: [f32; 3], to: f32, k: f32| c.map(|v| v + (to - v) * k);
+        for (i, d) in out.iter_mut().enumerate() {
+            let c = d.material.base_color;
+            let c = mix(mix([c[0], c[1], c[2]], 0.02, if i == 0 { black } else { 0.0 }), 0.80, white * if i == 0 { 0.45 } else { 0.85 });
+            d.material.base_color = [c[0], c[1], c[2], 1.0];
+            if i == 0 && black > 0.5 {
+                d.material.sss_strength = 0.0;
+            }
+            if i == 1 {
+                d.material.sss_color = mix(d.material.sss_color, 0.80, white * 0.85);
+                // Leaves are gone limb by limb.
+                for (b, m) in d.bone_matrices.iter_mut().enumerate() {
+                    if sway.leaves_left(b) < 0.15 + 0.6 * random(b as u32, 77) {
+                        *m = Mat4::ZERO;
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Draws a limb that broke off. `moved` takes it from where it broke to where it is now.
     pub fn draw_broken(&self, broken: &Broken, pose: &[Mat4], moved: Mat4, season: &TreeSeason, evergreen: bool, time: f32) -> Vec<HumanDrawCall> {
         let bones = pose.iter().enumerate().map(|(i, m)| if broken.limbs.contains(&i) { moved * *m } else { Mat4::ZERO }).collect();
@@ -435,7 +461,7 @@ impl Lawn {
                 return;
             }
             // Wide blades hide the shade between them; darker ones make up for it.
-            let shade = if mesh == self.near { 1.0 } else if mesh == self.middle { 0.92 } else { 0.86 };
+            let shade = if mesh == self.near { 0.66 + 0.34 * sward.greenness() } else if mesh == self.middle { 0.92 } else { 0.86 };
             let tint = |c: [f32; 3]| c.map(|v| v * shade);
             let mut grid = [Mat4::ZERO; 64];
             for k in 0..16 {
