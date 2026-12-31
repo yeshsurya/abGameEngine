@@ -8,6 +8,7 @@ members = [
     "crates/ab_animation",
     "crates/ab_particles",
     "crates/ab_physics",
+    "crates/ab_plants",
     "crates/ab_render",
     "crates/ab_platform",
     "crates/ab_engine",
@@ -22,6 +23,7 @@ members = [
     "games/wind_lab",
     "games/gravity_lab",
     "games/weather_lab",
+    "games/plant_lab",
 ]
 
 [workspace.package]
@@ -37,6 +39,7 @@ ab_assets = { path = "crates/ab_assets" }
 ab_animation = { path = "crates/ab_animation" }
 ab_particles = { path = "crates/ab_particles" }
 ab_physics = { path = "crates/ab_physics" }
+ab_plants = { path = "crates/ab_plants" }
 ab_render = { path = "crates/ab_render" }
 ab_platform = { path = "crates/ab_platform" }
 ab_engine = { path = "crates/ab_engine" }
@@ -76,6 +79,9 @@ strip = true
 opt-level = 2
 
 [profile.dev.package.ab_physics]
+opt-level = 2
+
+[profile.dev.package.ab_plants]
 opt-level = 2
 
 [profile.dev.package.glam]

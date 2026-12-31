@@ -7,6 +7,7 @@ pub use ab_input as input;
 pub use ab_math as math;
 pub use ab_particles as particles;
 pub use ab_physics as physics;
+pub use ab_plants as plant;
 pub use ab_platform as platform;
 pub use ab_render as render;
 pub use log;
@@ -15,6 +16,7 @@ pub mod character;
 pub mod clouds;
 pub mod cloth;
 pub mod metal;
+pub mod plants;
 pub mod water;
 pub mod weather;
 
@@ -43,6 +45,7 @@ pub mod prelude {
         ConvexHull, Metal, MetalFrame, MetalWorld, PhysicsWorld, RigidBody, RigidWorld, Sea, Section, Shape, Sky,
         SkyReport, SkySetup, Sounding, Water, AirFlow, Wind, Region, Climate, Lightning,
     };
+    pub use ab_plants::{Meadow, Species, Sward, Sway, Tree, TreeSeason};
     pub use ab_platform::{AppConfig, AppContext, Game};
     pub use ab_render::sky::{Atmosphere, CloudVolume, SkySettings};
 

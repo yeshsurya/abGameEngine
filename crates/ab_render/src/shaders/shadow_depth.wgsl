@@ -77,3 +77,15 @@ fn vs_shadow_hair(v: SkinnedVertexInput) -> @builtin(position) vec4<f32> {
     // Only half the strands are drawn into the shadow map, so each one casts double width.
     return light_vp * vec4<f32>(center + side * v.tangent.w * 2.0, 1.0);
 }
+
+// Leaves of trees; must fold and drop as in `plants.wgsl`.
+@vertex
+fn vs_shadow_leaf(v: SkinnedVertexInput) -> @builtin(position) vec4<f32> {
+    let grown = step(v.tangent.w, obj.pbr_params.z) * obj.pbr_params.y;
+    let local = vec4<f32>(v.position + v.tangent.xyz * (1.0 - grown), 1.0);
+    if (obj.extra_params.z < 0.5) {
+        return light_vp * obj.model * local;
+    }
+    let m = obj.bones[min(v.joints.x, 63u)] * v.weights.x + obj.bones[min(v.joints.y, 63u)] * v.weights.y;
+    return light_vp * obj.model * m * local;
+}

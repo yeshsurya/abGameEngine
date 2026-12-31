@@ -35,6 +35,11 @@ A lightweight, cross-platform **3D code-first game engine** written in Rust (`wg
   - `Lightning` — flashes as often as the height of a storm's cloud allows, with branches, flicker and late thunder (times and loudness; no sound is played)
   - `Wing` — lift, drag and stall for gliders and aircraft; `wing::sailplane` is a ready-made training glider. `Wind::follow_sky` lets things ride the rising air of a `Sky`
   - `PhysicsWorld` (also `MetalWorld`) — all of it together. Metal frames do not feel water yet
+- `crates/ab_plants` — Plants that live:
+  - `Tree` — grows year by year as its buds compete for light (after Palubicki et al.); oak, birch and spruce take their shapes without any outline being given, lean toward light, and remember dry years in their rings
+  - `Sway` — a grown tree as up to 60 limbs of real wood that swing together; limbs break where stress passes the strength of the wood. Trees are not uprooted
+  - `Meadow` — grass that bends as thin beams, so gusts run over it as waves; what rolls over it leaves a trail
+  - `season` — light, warmth, rain and soil water make grass grow, dry out and recover, and trees leaf out, turn and shed
 - `crates/ab_render` — `wgpu` 3D renderer with instanced lit pipeline + **Human PBR Pipeline** (Cook-Torrance GGX, 4-bone GPU skinning, 2048x2048 PCF soft shadows, Pre-Integrated Skin SSS LUT, procedural pore micro-normals, parallax wet-cornea eye shader, strand hair with Marschner R/TT/TRT fiber scattering and volumetric self-shadowing, 4x MSAA with alpha-to-coverage, studio IBL, and ACES tone mapping)
   - `sky` — `Atmosphere` (sky and sun color from air and haze scattering, and matching lights), volumetric clouds with self-shadowing, rain shafts and cloud shadows on meshes, and an endless ground. Clouds are always behind meshes
 - `crates/ab_platform` — Cross-platform app lifecycle and fixed-timestep game loop
@@ -42,6 +47,7 @@ A lightweight, cross-platform **3D code-first game engine** written in Rust (`wg
   - `metal_mesh` and `shape_mesh` draw metal frames and rigid shapes; `HumanMaterial::metal` makes them glow by temperature
   - `LiveSky` runs a `Sky` on its own thread, faster than life, and feeds it to the renderer; `cloud_volume` packs one by hand
   - `weather` — reads forecasts of Open-Meteo into the air over a place (`Forecast`), asks for them if the feature `live-weather` is on and the game calls `LiveWeather::ask`, and draws rain, snow and lightning. Weather data by [Open-Meteo.com](https://open-meteo.com), CC BY 4.0; their free service is for non-commercial use only
+  - `plants` — meshes of trees and `Lawn`, which draws a meadow in three levels of detail around the eye
   - `water_mesh` and `sea_mesh` draw water surfaces with `HumanMaterial::water` (Fresnel reflection, tint by depth, foam); submit them last
   - `Character::from_gltf` turns a rigged `.glb` of any joint count into a playable skeleton, clips and render parts; `skeleton_debug_mesh` draws the bones and `muscle_mesh` the muscles, colored by activation and bulging as they shorten
 - `crates/ab_cli` — Developer CLI (`ab doctor`, `ab new`, `ab run desktop`, `ab dev web`, `ab build android`)
@@ -55,6 +61,7 @@ A lightweight, cross-platform **3D code-first game engine** written in Rust (`wg
 - `games/wind_lab` — Four windy scenes: things falling side by side, flags with a rope and a metal sign, a street that blocks and funnels the wind, and a boat below a storm that makes its own wind and waves
 - `games/gravity_lab` — Four scenes: one throw in five gravities, a scale that reads newtons, a small planet with moons, and masses that pull each other together
 - `games/weather_lab` — Five scenes: a summer day with a glider in rising air, a weather map, one place on that map with its rain and snow, a forecast for a real place, and a thunderstorm
+- `games/plant_lab` — Four scenes: a meadow with a rolling ball, a tree from seedling to full size, a wood through the year, and a storm that breaks limbs
 - `templates/web` — Responsive WebAssembly HTML/CSS shell
 - `templates/android` — Android Studio Gradle template
 
@@ -95,6 +102,9 @@ cargo run -p ab_cli -- run --game gravity_lab --release
 # Run the weather lab (1-5 scene, Up/Down time, W winter, P place, Enter get its forecast, Space act, R restart)
 cargo run -p ab_cli -- run --game weather_lab --release
 
+# Run the plant lab (1-4 scene, Up/Down wind, W/S time, Space act, Q mow or drought, R restart)
+cargo run -p ab_cli -- run --game plant_lab --release
+
 # Render the showcase to a PNG without opening a window (args: file yaw pitch distance lighting)
 cargo run --release -p human_showcase --example capture -- shot.png 0.6 0.1 1.2 golden
 
@@ -118,5 +128,7 @@ Muscle parameters and attachment paths in `crates/ab_animation/src/muscle_data.r
 - Gravity: surface values from NASA's planetary fact sheet. Tests compare falling times, a round orbit and floating depth with the formulas
 - Wind: roughness of land after Davenport and Wieringa; gust shares of IEC 61400-1 with von Karman's spectrum; drag coefficients from Hoerner and NASA; lift of spinning balls from Sawicki, Hubbard & Stronge. Tests compare with falling speeds of sports balls (Clanet 2015), the sheltered length behind a cube (Hearst et al. 2016) and the rhythm of swirls behind a square post
 - Weather: map after Phillips (1954); snow in the manner of Dudhia (1989); flash rates from Price & Rind (1992, 1993) and Michalon et al. (1999); fog and visibility from Kunkel (1984); glider sized like the ASK 21. Tests compare with the growth rate of theory, usual ranges of pressure, jets and sea breezes, and the glider's published glide
+- Plants: bud competition after Palubicki et al. (2009) and Borchert & Honda; light use of about 3 g/MJ from Fukai et al. (1976); water use after Priestley & Taylor (1972). Tests compare with yields of Irish pastures (Teagasc), sway frequencies of real trees (Moore & Maguire 2004), the swing of a beam, and storms that break trees (Virot et al. 2016)
+- Estimates in the plants: angles, shoot lengths and shade of the species, drag and weight of leaves, how much knots weaken wood, stiffness of grass, and timing of leaves. Wood values of oak and birch were not checked against the Wood Handbook
 - Estimates in the weather: snow's fall speed and growth, melting, heat of the ground, how storms use up the contrast that feeds them, shape and flicker of lightning, the glider's inertia and drag. `weather_sample.json` is made up, not measured
 - Estimates in the wind: how pressure on slanted plates and the turning of tumbling sheets depend on angle and spin, and drag of many-sided round bodies

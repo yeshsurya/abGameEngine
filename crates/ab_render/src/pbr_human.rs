@@ -77,6 +77,12 @@ pub enum ShaderMode {
     /// Clear water, drawn over what lies behind it, so submit it last. `uv.x` is how far the view
     /// passes through the water, m, and `uv.y` the share of foam.
     Water = 8,
+    /// Blades of grass, both sides seen. The 64 matrices hold how they stand; see `plants.wgsl`.
+    Grass = 9,
+    /// Leaves of a tree, both sides seen, skinned by two limbs.
+    Leaves = 10,
+    /// Bark or soil: rough and without shine.
+    Matte = 11,
 }
 
 /// Physically-based material parameters for human skin, eyes, hair, and standard props/clothing.
@@ -195,6 +201,48 @@ impl HumanMaterial {
             curvature_scale: ripples,
             ..Self::standard([color[0], color[1], color[2], murk])
         }
+    }
+
+    /// Grass, see [`ShaderMode::Grass`]: colors of living and dry blades, share that lives, leaf area
+    /// over ground area, side of the patch, m, and time, s.
+    pub fn grass(green: [f32; 3], dry: [f32; 3], alive: f32, leaves: f32, size: f32, time: f32) -> Self {
+        Self {
+            shader_mode: ShaderMode::Grass,
+            roughness: 0.42,
+            metallic: alive,
+            sss_strength: leaves,
+            sss_color: dry,
+            ao_strength: time,
+            curvature_scale: size,
+            ..Self::standard([green[0], green[1], green[2], 1.0])
+        }
+    }
+
+    /// Leaves, see [`ShaderMode::Leaves`]: colors in summer and autumn, how far they have opened, how
+    /// many still hang and how far they have turned, 0..1 each, then how strongly they flutter, and
+    /// time, s.
+    pub fn leaves(green: [f32; 3], autumn: [f32; 3], [open, hanging, turned]: [f32; 3], flutter: f32, time: f32) -> Self {
+        Self {
+            shader_mode: ShaderMode::Leaves,
+            roughness: 0.42,
+            metallic: open,
+            sss_strength: hanging,
+            sss_color: autumn,
+            pore_detail_scale: flutter,
+            ao_strength: time,
+            curvature_scale: turned,
+            ..Self::standard([green[0], green[1], green[2], 1.0])
+        }
+    }
+
+    /// Bark; `marks` is how many dark cross marks it has, as birches do.
+    pub fn bark(color: [f32; 3], marks: f32) -> Self {
+        Self { shader_mode: ShaderMode::Matte, sss_strength: marks, ao_strength: 0.75, ..Self::standard([color[0], color[1], color[2], 1.0]) }
+    }
+
+    /// Bare or grown-over ground. `open` is the share of the sky it sees.
+    pub fn soil(color: [f32; 3], open: f32) -> Self {
+        Self { shader_mode: ShaderMode::Matte, metallic: 1.0, ao_strength: open, ..Self::standard([color[0], color[1], color[2], 1.0]) }
     }
 
     /// Standard Cook-Torrance GGX PBR material preset (clothing, props, studio floor).
@@ -324,7 +372,9 @@ impl HumanLightRig {
 
         let focus = self.shadow_focus;
         let e = self.shadow_extent.max(0.05);
-        let light_pos = focus - dir * 8.0;
+        // Deep enough for tall things in wide scenes.
+        let back = (1.5 * e).max(8.0);
+        let light_pos = focus - dir * back;
         let up = if dir.y.abs() > 0.98 {
             Vec3::Z
         } else {
@@ -332,7 +382,7 @@ impl HumanLightRig {
         };
 
         let view = Mat4::look_at_rh(light_pos, focus, up);
-        let proj = Mat4::orthographic_rh(-e, e, -e, e, 0.5, 18.0);
+        let proj = Mat4::orthographic_rh(-e, e, -e, e, 0.5, 2.0 * back + 2.0);
         proj * view
     }
 }
@@ -441,6 +491,10 @@ pub struct HumanPbrPipeline {
     overlay_pipeline: wgpu::RenderPipeline,
     solid_pipeline: wgpu::RenderPipeline,
     water_pipeline: wgpu::RenderPipeline,
+    leaf_shadow_pipeline: wgpu::RenderPipeline,
+    grass_pipeline: wgpu::RenderPipeline,
+    leaf_pipeline: wgpu::RenderPipeline,
+    matte_pipeline: wgpu::RenderPipeline,
 
     _shadow_texture: wgpu::Texture,
     shadow_view: wgpu::TextureView,
@@ -852,6 +906,8 @@ impl HumanPbrPipeline {
         let hair_shadow_pipeline =
             make_shadow_pipeline("hair_shadow_pipeline", "vs_shadow_hair", None);
 
+        let leaf_shadow_pipeline = make_shadow_pipeline("leaf_shadow_pipeline", "vs_shadow_leaf", None);
+
         let scene_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("human_pbr_shader"),
             source: wgpu::ShaderSource::Wgsl(
@@ -859,7 +915,8 @@ impl HumanPbrPipeline {
                     include_str!("shaders/human_pbr.wgsl"),
                     include_str!("shaders/hair_strands.wgsl"),
                     include_str!("shaders/debug_overlay.wgsl"),
-                    include_str!("shaders/water.wgsl")
+                    include_str!("shaders/water.wgsl"),
+                    include_str!("shaders/plants.wgsl")
                 )
                 .into(),
             ),
@@ -965,7 +1022,16 @@ impl HumanPbrPipeline {
             wgpu::CompareFunction::Less,
         );
 
+        let plant_pipeline = |label, vs, fs, cull| make_scene_pipeline(label, vs, fs, cull, None, false, wgpu::CompareFunction::Less);
+        let grass_pipeline = plant_pipeline("grass_pipeline", "vs_grass", "fs_leaf", None);
+        let leaf_pipeline = plant_pipeline("leaf_pipeline", "vs_leaf", "fs_leaf", None);
+        let matte_pipeline = plant_pipeline("matte_pipeline", "vs_main", "fs_matte", Some(wgpu::Face::Back));
+
         Self {
+            leaf_shadow_pipeline,
+            grass_pipeline,
+            leaf_pipeline,
+            matte_pipeline,
             shadow_pipeline,
             scene_pipeline,
             hair_shadow_pipeline,
@@ -1175,7 +1241,8 @@ impl HumanPbrPipeline {
             // Strands are stored in random order, so half of them is an even subset. They are
             // drawn at double width, which keeps the volume's density for half the cost.
             let (pipeline, num_indices) = match draw.material.shader_mode {
-                ShaderMode::DebugOverlay | ShaderMode::Water => continue,
+                ShaderMode::DebugOverlay | ShaderMode::Water | ShaderMode::Grass => continue,
+                ShaderMode::Leaves => (&self.leaf_shadow_pipeline, mesh.num_indices),
                 ShaderMode::HairStrands => (
                     &self.hair_shadow_pipeline,
                     (mesh.num_indices / 2).next_multiple_of(6),
@@ -1213,6 +1280,9 @@ impl HumanPbrPipeline {
                 ShaderMode::DebugOverlay => &self.overlay_pipeline,
                 ShaderMode::DebugSolid => &self.solid_pipeline,
                 ShaderMode::Water => &self.water_pipeline,
+                ShaderMode::Grass => &self.grass_pipeline,
+                ShaderMode::Leaves => &self.leaf_pipeline,
+                ShaderMode::Matte => &self.matte_pipeline,
                 _ => &self.scene_pipeline,
             });
             pass.set_bind_group(1, &slot.bind_group, &[]);

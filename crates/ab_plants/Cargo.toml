@@ -1,0 +1,9 @@
+[package]
+name = "ab_plants"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ab_math.workspace = true
+ab_physics.workspace = true
