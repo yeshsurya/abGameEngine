@@ -1,6 +1,6 @@
 //! Renders the demo offscreen to a PNG.
 //!
-//! `cargo run --release -p plant_lab --example capture_plant -- out.png [scene 1-4] [frames]
+//! `cargo run --release -p plant_lab --example capture_plant -- out.png [scene 1-5] [frames]
 //!  [years or days to skip] [yaw] [pitch] [distance] [wind]`
 
 #[cfg(any(target_arch = "wasm32", target_os = "android"))]

@@ -1,14 +1,12 @@
 //! What sun, warmth and rain do to plants, day by day.
 //!
-//! Leaves catch light by Beer's law and turn it into plant matter at a fixed rate for each unit of
-//! light, slowed by cold and by drought. Water comes from a store in the soil that rain fills and
-//! the sun empties.
+//! Leaves make sugar as [`crate::leaf`] works out. Water comes from a store in the soil that rain
+//! fills and the sun empties. What single trees do with their sugar is in [`crate::life`].
 //!
-//! Sources: about 3 g of dry matter for each MJ of light that plants can use, and an extinction of
-//! 0.4 to 0.5, are measured in cereals and grasses (Fukai et al. 1976; barley trials at
-//! Hermitage). Water use follows Priestley & Taylor (1972) in short form. The answers to warmth, the
+//! Water use of grass follows Priestley & Taylor (1972) in short form. The answers to warmth, the
 //! timing of leaves, and how matter is shared are estimates.
 
+use crate::leaf::{day_of_leaves, Leaf};
 use ab_physics::sun::toward_sun;
 
 /// Weather of one day.
@@ -22,6 +20,8 @@ pub struct Day {
     pub rain: f32,
     /// Hours between sunrise and sunset.
     pub length: f32,
+    /// Sine of the height of the sun at noon.
+    pub noon: f32,
 }
 
 impl Day {
@@ -31,8 +31,10 @@ impl Day {
     pub fn usual(latitude: f32, day: f32, warmth: f32, swing: f32, cover: f32, rain: f32) -> Self {
         let mut sunlight = 0.0;
         let mut length = 0.0;
+        let mut noon = 0.0_f32;
         for quarter in 0..96 {
             let up = toward_sun(latitude, day, quarter as f32 * 0.25).y;
+            noon = noon.max(up);
             if up > 0.0 {
                 length += 0.25;
                 sunlight += 1361.0 * up * 0.75_f32.powf(1.0 / up.max(0.05)) * 900.0 / 1e6;
@@ -40,14 +42,74 @@ impl Day {
         }
         // The warmest day comes about four weeks after the longest.
         let turn = ((day - 200.0) / 365.25 * std::f32::consts::TAU).cos() * latitude.signum();
-        Self { temperature: warmth + swing * turn, sunlight: sunlight * (1.0 - 0.7 * cover), rain, length }
+        Self { temperature: warmth + swing * turn, sunlight: sunlight * (1.0 - 0.7 * cover), rain, length, noon }
+    }
+
+    /// Share of the sunlight above the air that got through, 0..1.
+    pub fn clearness(&self) -> f32 {
+        let above = 1361.0 * self.noon * std::f32::consts::FRAC_2_PI * self.length * 3600.0 / 1e6;
+        if above > 0.01 { (self.sunlight / above).clamp(0.0, 1.0) } else { 0.0 }
+    }
+
+    /// Lowest temperature of the night, K. Clear skies make cold nights (an estimate).
+    pub fn coldest(&self) -> f32 {
+        self.temperature - 1.5 - 6.0 * self.clearness()
     }
 }
 
-/// Dry matter made from light that plants can use, breathing taken off, g per MJ.
-const EFFICIENCY: f32 = 3.0;
-/// Share of sunlight that plants can use.
-const USABLE: f32 = 0.48;
+/// Days that differ from each other as real ones do: dry and wet spells, bright and dull days, warm
+/// and cold weeks. The same seed gives the same weather.
+#[derive(Clone, Copy, Debug)]
+pub struct Seasons {
+    pub latitude: f32,
+    /// Average temperature of the year, K, and half the difference between summer and winter.
+    pub warmth: f32,
+    pub swing: f32,
+    /// Share of days with rain, and what falls on one, mm.
+    pub wet: f32,
+    pub rain: f32,
+    /// Where the chances stand; see [`Seasons::with_seed`].
+    pub seed: u32,
+    pub raining: bool,
+    /// How much warmer than usual it is now, K.
+    pub odd: f32,
+}
+
+impl Seasons {
+    /// Low country by the North Sea: 9.6 C on average, 2.2 in January, 17 in July (Fu et al. 2012, for
+    /// Belgium). Rain is about 800 mm a year.
+    pub const BELGIUM: Self = Self { latitude: 51.2, warmth: 282.75, swing: 7.4, wet: 0.5, rain: 4.4, seed: 7, raining: false, odd: 0.0 };
+
+    #[must_use]
+    pub fn with_seed(self, seed: u32) -> Self {
+        Self { seed: seed.wrapping_mul(2_654_435_761) ^ 0x5bd1_e995, ..self }
+    }
+
+    fn random(&mut self) -> f32 {
+        self.seed = self.seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (self.seed >> 8) as f32 / (1 << 24) as f32
+    }
+
+    /// The weather of a day of the year, counted from 1 January. Call it day after day.
+    pub fn next(&mut self, day: f32) -> Day {
+        // Rain follows rain more often than not.
+        let chance = self.wet + if self.raining { 0.22 } else { -0.22 } * (1.0 - self.wet).min(self.wet) * 2.0;
+        self.raining = self.random() < chance;
+        let bell = self.random() + self.random() + self.random() - 1.5;
+        self.odd = 0.8 * self.odd + 3.6 * bell;
+        let u = self.random();
+        let cover = if self.raining { 0.65 + 0.35 * u } else { 0.85 * u };
+        let rain = if self.raining { self.rain * 2.0 * self.random() } else { 0.0 };
+        let mut out = Day::usual(self.latitude, day, self.warmth, self.swing, cover, rain);
+        out.temperature += self.odd;
+        out
+    }
+}
+
+/// Share of the bound carbon that stays in the plant as new matter; about half in most stands.
+const KEPT: f32 = 0.5;
+/// Carbon in dry matter.
+const CARBON_SHARE: f32 = 0.45;
 /// Extinction of light by grass leaves.
 const EXTINCTION: f32 = 0.5;
 
@@ -78,6 +140,15 @@ impl Soil {
         (self.water / self.room / 0.5).clamp(0.0, 1.0)
     }
 
+    /// A day below leaves of an area per ground area that use `drunk` mm.
+    pub fn pass_below(&mut self, day: &Day, leaves: f32, drunk: f32) {
+        // A quarter of the rain on a full crown dries off the leaves; the ground dries where the sun
+        // gets to it. Both are estimates.
+        let shade = (-EXTINCTION * leaves).exp();
+        let bare = 0.13 * day.sunlight * shade * self.ease();
+        self.water = (self.water + day.rain * (0.75 + 0.25 * shade) - bare - drunk).clamp(0.0, self.room);
+    }
+
     /// Rain comes in and leaves of an area per ground area draw water out.
     pub fn pass(&mut self, day: &Day, leaves: f32) {
         // Heat that sunlight brings, less what the ground sends back, evaporates water.
@@ -100,14 +171,18 @@ pub struct Sward {
     pub straw: f32,
     /// Grown since the start, g per square meter.
     pub grown: f32,
+    /// Sugar in stubble and roots, g per square meter, from which cut or dried grass starts again.
+    pub store: f32,
 }
 
 /// Leaf area that a gram of grass makes, m^2.
 const LEAF_PER_GRAM: f32 = 0.022;
+/// Most sugar in store, g per square meter; an estimate.
+const FULL: f32 = 90.0;
 
 impl Default for Sward {
     fn default() -> Self {
-        Self { soil: Soil::default(), green: 90.0, straw: 10.0, grown: 0.0 }
+        Self { soil: Soil::default(), green: 90.0, straw: 10.0, grown: 0.0, store: FULL }
     }
 }
 
@@ -134,14 +209,17 @@ impl Sward {
         let leaves = self.leaves();
         self.soil.pass(day, leaves);
         let ease = self.soil.ease();
-        let caught = USABLE * day.sunlight * (1.0 - (-EXTINCTION * leaves).exp());
-        // A fifth goes into roots.
-        let grown = 0.8 * EFFICIENCY * caught * warmth(day.temperature) * ease;
+        let made = day_of_leaves(&Leaf::GRASS, leaves, day, ease, 0.8).gross * KEPT / CARBON_SHARE;
+        // Two fifths go into roots, and some into the store until it is full.
+        let saved = (0.25 * made).min(FULL - self.store).max(0.0);
+        // Where few leaves are left, the store pays for new ones.
+        let spent = self.store * 0.07 * warmth(day.temperature) * ease * (-1.2 * leaves).exp();
+        self.store += saved - spent;
+        let grown = 0.6 * (made - saved) + spent;
         // Leaves live about six weeks in summer and longer in the cold; drought ages them.
         let pace = 1.0 / 45.0 * (0.25 + 0.75 * warmth(day.temperature)) * (1.0 + 4.0 * (1.0 - ease).powi(2));
         let died = self.green * pace;
-        // A few leaves are always left to start again.
-        self.green = (self.green + grown - died).max(12.0);
+        self.green = (self.green + grown - died).max(0.5);
         // Worms and mold clear dead leaves away.
         self.straw = (self.straw + died) * (1.0 - 0.035 * (0.3 + 0.7 * ease));
         self.grown += grown;
@@ -194,8 +272,13 @@ impl TreeSeason {
             // Buds open after about 150 degree days and leaves are full two or three weeks later.
             self.open = self.open.max(((self.sum - 150.0) / 170.0).clamp(0.0, 1.0));
         }
-        // Short days and cool nights turn the leaves.
-        if !rising && day.length < 12.3 {
+        self.turn(day, wind, rising, 12.3);
+    }
+
+    /// Short days and cool nights turn the leaves, from a length of day on, in hours.
+    pub(crate) fn turn(&mut self, day: &Day, wind: f32, rising: bool, from: f32) {
+        let c = day.temperature - 273.15;
+        if !rising && day.length < from {
             let pace = 0.018 + 0.004 * (14.0 - c).clamp(0.0, 10.0);
             self.color = (self.color + pace).min(1.0);
             let loose = ((self.color - 0.55) / 0.45).max(0.0);
@@ -208,17 +291,23 @@ impl TreeSeason {
     }
 }
 
-/// How good a year is for trees, 0..1, for [`crate::Tree::grow`]: light, warmth and water of each day,
-/// against a fine year in the middle latitudes.
+/// How good a year is for trees, 0..1, for [`crate::Tree::grow`]: the sugar that a full crown would make
+/// of these days, against a fine year in the middle latitudes.
 pub fn year_of_growth(days: impl IntoIterator<Item = Day>) -> f32 {
     let mut soil = Soil { water: 200.0, room: 220.0 };
     let mut sum = 0.0;
     for day in days {
-        soil.pass(&day, 4.0);
-        sum += day.sunlight * warmth(day.temperature) * soil.ease();
+        // Leaves are out while it is warm.
+        let leaves = if day.temperature > 281.0 { 4.0 } else { 0.0 };
+        let made = day_of_leaves(&Leaf::BROAD, leaves, &day, soil.ease(), 0.8);
+        soil.pass_below(&day, leaves, made.water);
+        sum += made.gross;
     }
-    (sum / 2300.0).clamp(0.0, 1.0)
+    (sum / GOOD_YEAR).clamp(0.0, 1.0)
 }
+
+/// Carbon that a full crown binds in a fine year, g per square meter of ground.
+const GOOD_YEAR: f32 = 2000.0;
 
 #[cfg(test)]
 mod tests {
@@ -250,7 +339,7 @@ mod tests {
     #[test]
     fn drought_turns_grass_to_straw_and_rain_brings_it_back() {
         let mut s = Sward::default();
-        let day = |rain| Day { temperature: 298.0, sunlight: 25.0, rain, length: 15.0 };
+        let day = |rain| Day { temperature: 298.0, sunlight: 25.0, rain, length: 15.0, noon: 0.85 };
         (0..30).for_each(|_| { s.pass(&day(5.0)); });
         let lush = (s.greenness(), s.height());
         (0..80).for_each(|_| { s.pass(&day(0.0)); });
@@ -260,6 +349,13 @@ mod tests {
         assert!(lush.0 > 0.7 && dry < 0.45 && s.greenness() > 0.65);
         let before = s.height();
         assert!(s.mow(0.05) > 0.0 && s.height() < before);
+        // Cut to the ground every few days, grass uses up its store.
+        let full = s.store;
+        for _ in 0..12 {
+            s.mow(0.022);
+            (0..5).for_each(|_| { s.pass(&day(6.0)); });
+        }
+        assert!(s.store < 0.5 * full, "{} {full}", s.store);
     }
 
     #[test]

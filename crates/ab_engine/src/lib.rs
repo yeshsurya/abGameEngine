@@ -45,7 +45,7 @@ pub mod prelude {
         ConvexHull, Metal, MetalFrame, MetalWorld, PhysicsWorld, RigidBody, RigidWorld, Sea, Section, Shape, Sky,
         SkyReport, SkySetup, Sounding, Water, AirFlow, Wind, Region, Climate, Lightning,
     };
-    pub use ab_plants::{Meadow, Species, Sward, Sway, Tree, TreeSeason};
+    pub use ab_plants::{Life, Meadow, Seasons, Species, Sward, Sway, Tree, TreeSeason};
     pub use ab_platform::{AppConfig, AppContext, Game};
     pub use ab_render::sky::{Atmosphere, CloudVolume, SkySettings};
 

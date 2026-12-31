@@ -97,6 +97,24 @@ impl Species {
         pipe: 2.05,
         longest: 4,
     };
+    /// Low and round, on a short stem.
+    pub const APPLE: Self = Self {
+        wood: Wood { density: 950.0, stiffness: 8.8e9, strength: 60.0e6 },
+        conifer: false,
+        leader: 0.47,
+        vigor: 1.30,
+        step: 0.20,
+        spread: 1.05,
+        upward: 0.0,
+        lightward: 0.20,
+        thrift: 0.17,
+        shade: 0.16,
+        leaf_area: 0.09,
+        leaf_life: 1,
+        twig: 0.0035,
+        pipe: 2.2,
+        longest: 4,
+    };
     /// One straight stem with whorls of level branches.
     pub const SPRUCE: Self = Self {
         wood: Wood { density: 750.0, stiffness: 8.5e9, strength: 39.0e6 },

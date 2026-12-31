@@ -152,7 +152,8 @@ fn fs_leaf(in: PlantOutput) -> @location(0) vec4<f32> {
     let sun = scene.key_color.rgb * scene.key_color.w * sun_past_shadows(in.shadow_coord, in.world_pos, 0.0012) * in.open.x;
     let facing = dot(n, l);
     // What shines through has passed the leaf's green twice.
-    let through = in.color * vec3<f32>(0.95, 1.05, 0.45);
+    // White petals have no green to pass.
+    let through = in.color * mix(vec3<f32>(0.95, 1.05, 0.45), vec3<f32>(0.85), smoothstep(0.25, 0.5, in.color.b));
     var lit = (in.color * max(facing, 0.0) + through * max(-facing, 0.0)) * sun / PI;
     let sky = mix(scene.ambient_ground.rgb, scene.ambient_sky.rgb, n.y * 0.5 + 0.5);
     let below = mix(scene.ambient_ground.rgb, scene.ambient_sky.rgb, -n.y * 0.5 + 0.5);

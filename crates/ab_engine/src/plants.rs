@@ -1,6 +1,7 @@
 //! Meshes for the plants of [`ab_plants`]: trees that sway, and grass by the hundred thousand blades.
 
 use ab_math::{Mat4, Quat, Vec3, Vec4};
+use ab_plants::life::{Bloom, Flowers};
 use ab_plants::{Broken, Meadow, Species, Sward, Sway, Tree, TreeSeason};
 use ab_render::pbr_human::{HumanDrawCall, HumanMaterial, HumanMeshData, SkinnedVertex};
 
@@ -23,6 +24,8 @@ impl TreeLook {
             Self { bark: [0.13, 0.085, 0.06], marks: 0.0, leaf: [0.028, 0.070, 0.030], autumn: [0.028, 0.070, 0.030] }
         } else if *species == Species::BIRCH {
             Self { bark: [0.62, 0.60, 0.55], marks: 1.0, leaf: [0.075, 0.150, 0.025], autumn: [0.52, 0.33, 0.02] }
+        } else if *species == Species::APPLE {
+            Self { bark: [0.20, 0.165, 0.13], marks: 0.0, leaf: [0.060, 0.130, 0.026], autumn: [0.42, 0.27, 0.03] }
         } else {
             Self { bark: [0.16, 0.125, 0.09], marks: 0.0, leaf: [0.050, 0.115, 0.022], autumn: [0.36, 0.13, 0.025] }
         }
@@ -190,6 +193,118 @@ pub fn loose_leaves_mesh(leaves: &[(Vec3, Quat, f32)]) -> HumanMeshData {
         mesh.indices.extend([0, 1, 2]);
     }
     mesh
+}
+
+/// Flowers of a tree in full bloom; at most about `most` petals, strings or cones.
+pub fn flower_mesh(tree: &Tree, sway: &Sway, bloom: Bloom, most: usize) -> HumanMeshData {
+    let mut mesh = HumanMeshData { vertices: Vec::new(), indices: Vec::new() };
+    // Flowers stand on wood of the year before or older, cones on the ends of the upper branches.
+    let high = tree.root().y + 0.55 * tree.height();
+    let sites: Vec<usize> = (0..tree.joints.len())
+        .filter(|i| {
+            let j = &tree.joints[*i];
+            match bloom {
+                Bloom::Petals => j.born < tree.age && j.radius < 3.5 * tree.species.twig,
+                Bloom::Catkins => tree.has_leaves(*i),
+                Bloom::Cones => tree.has_leaves(*i) && j.end.y > high && j.order > 0 && j.radius < 1.2 * tree.species.twig,
+            }
+        })
+        .collect();
+    // A cluster of apple flowers has five or six, each with five petals.
+    let each = match bloom {
+        Bloom::Petals => 25,
+        Bloom::Catkins => 6,
+        Bloom::Cones => 3,
+    };
+    let clusters = match bloom {
+        Bloom::Petals => 2,
+        _ => 1,
+    };
+    let wanted = sites.len() * each * clusters;
+    let mut id = 0;
+    for (n, i) in sites.into_iter().enumerate() {
+        let j = &tree.joints[i];
+        for c in 0..clusters {
+            let r = |salt| random((n * clusters + c) as u32, salt) - 0.5;
+            if (r(70) + 0.5) * wanted as f32 > most as f32 {
+                continue;
+            }
+            let at = tree.start(i).lerp(j.end, 0.75 - 0.5 * c as f32 + 0.3 * r(71));
+            let limb = sway.limb_of[i];
+            let light = j.light.clamp(0.3, 1.0);
+            match bloom {
+                Bloom::Petals => {
+                    let side = Quat::from_axis_angle(j.way, (n + c) as f32 * 2.399_963) * j.way.any_orthonormal_vector();
+                    let spur = (side + Vec3::Y * 0.7).normalize_or(Vec3::Y);
+                    let heart = at + spur * 0.035;
+                    for f in 0..5 {
+                        // One in the middle and the others around it.
+                        let turn = f as f32 * std::f32::consts::FRAC_PI_2 + r(72) * 6.0;
+                        let (a, b) = spur.any_orthonormal_pair();
+                        let lean = if f == 0 { Vec3::ZERO } else { a * turn.cos() + b * turn.sin() };
+                        let face = (spur + lean * 0.75 + Vec3::new(r(73 + f), r(80 + f), r(90 + f)) * 0.3).normalize_or(Vec3::Y);
+                        let middle = heart + lean * 0.030 + face * 0.012;
+                        let (u, v) = face.any_orthonormal_pair();
+                        for p in 0..5 {
+                            id += 1;
+                            let turn = p as f32 * std::f32::consts::TAU / 5.0 + r(100 + f) * 3.0;
+                            let out = u * turn.cos() + v * turn.sin();
+                            let long = (out + face * 0.35).normalize() * 0.021;
+                            let wide = face.cross(out).normalize_or(Vec3::X) * 0.0098;
+                            push_leaf(&mut mesh, middle + out * 0.002, long, wide, face, light, limb, id);
+                        }
+                    }
+                }
+                Bloom::Catkins => {
+                    for k in 0..3 {
+                        let hang = (Vec3::NEG_Y + Vec3::new(r(60 + k), 0.0, r(64 + k)) * 0.35).normalize();
+                        let long = hang * (0.055 + 0.03 * r(67 + k));
+                        let foot = at + Vec3::new(r(50 + k), 0.0, r(54 + k)) * 0.03;
+                        for wide in [Vec3::X, Vec3::Z] {
+                            id += 1;
+                            push_leaf(&mut mesh, foot, long, wide * 0.0042, wide.cross(hang), light, limb, id);
+                        }
+                    }
+                }
+                Bloom::Cones => {
+                    for k in 0..3 {
+                        id += 1;
+                        let turn = k as f32 * std::f32::consts::FRAC_PI_3;
+                        let wide = Vec3::new(turn.cos(), 0.0, turn.sin());
+                        push_leaf(&mut mesh, j.end, Vec3::Y * 0.045, wide * 0.010, wide.cross(Vec3::Y), light, limb, id);
+                    }
+                }
+            }
+        }
+    }
+    if mesh.indices.is_empty() {
+        return HumanMeshData { vertices: vec![bytemuck_zero(); 3], indices: vec![0, 1, 2] };
+    }
+    mesh
+}
+
+/// Color of petals, strings or cones that are `opened` 0..1 and `frozen` 0..1.
+pub fn flower_color(bloom: Bloom, opened: f32, frozen: f32) -> [f32; 3] {
+    let (bud, open) = match bloom {
+        // Apple buds are pink and open to white.
+        Bloom::Petals => (Vec3::new(0.62, 0.17, 0.24), Vec3::new(0.80, 0.70, 0.71)),
+        Bloom::Catkins => (Vec3::new(0.16, 0.17, 0.05), Vec3::new(0.38, 0.33, 0.07)),
+        Bloom::Cones => (Vec3::new(0.30, 0.03, 0.05), Vec3::new(0.40, 0.05, 0.07)),
+    };
+    bud.lerp(open, opened.clamp(0.0, 1.0)).lerp(Vec3::new(0.16, 0.09, 0.04), 0.8 * frozen).to_array()
+}
+
+/// Draws the flowers of a tree, registered as `mesh` from a [`flower_mesh`], where the tree stands. Nothing if
+/// it has none now.
+pub fn flower_draw(mesh: usize, bloom: Bloom, flowers: &Flowers, sway: &Sway, model: Mat4, flutter: f32, time: f32) -> Option<HumanDrawCall> {
+    if flowers.open() < 0.005 {
+        return None;
+    }
+    let bones = sway.pose().into_iter().enumerate().map(|(i, m)| if sway.is_gone(i) { Mat4::ZERO } else { m }).collect();
+    let color = flower_color(bloom, flowers.opened * 1.4 - 0.2, flowers.frozen);
+    // Buds swell to flowers; petals fall one by one.
+    let state = [0.35 + 0.65 * flowers.opened, flowers.set * (1.0 - flowers.faded), 0.0];
+    Some(HumanDrawCall { mesh_id: mesh, model, material: HumanMaterial::leaves(color, color, state, flutter, time), bone_matrices: bones })
 }
 
 /// A tree ready to draw: two registered meshes and its motion.
@@ -418,6 +533,23 @@ mod tests {
             })
             .sum();
         assert!((0.5..1.3).contains(&(area / tree.leaf_area())), "{area} {}", tree.leaf_area());
+    }
+
+    #[test]
+    fn trees_bloom_in_their_own_way() {
+        for (species, bloom) in [(Species::APPLE, Bloom::Petals), (Species::BIRCH, Bloom::Catkins), (Species::SPRUCE, Bloom::Cones)] {
+            let tree = Tree::grown(species, Vec3::ZERO, 3, 11);
+            let sway = Sway::new(&tree);
+            let full = flower_mesh(&tree, &sway, bloom, usize::MAX);
+            let few = flower_mesh(&tree, &sway, bloom, 300);
+            assert!(full.indices.iter().all(|i| (*i as usize) < full.vertices.len()));
+            assert!(full.vertices.iter().all(|v| v.joints[0] < 64 && v.position.iter().all(|p| p.is_finite())));
+            println!("{bloom:?}: {} of {}", few.indices.len() / 6, full.indices.len() / 6);
+            assert!(few.indices.len() / 6 < 450 && full.indices.len() > 60);
+            let now = Flowers { set: 0.8, opened: 1.0, ..Default::default() };
+            assert!(flower_draw(0, bloom, &now, &sway, Mat4::IDENTITY, 0.1, 0.0).is_some());
+            assert!(flower_draw(0, bloom, &Flowers { faded: 1.0, ..now }, &sway, Mat4::IDENTITY, 0.1, 0.0).is_none());
+        }
     }
 
     #[test]

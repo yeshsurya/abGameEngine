@@ -36,6 +36,8 @@ A lightweight, cross-platform **3D code-first game engine** written in Rust (`wg
   - `Wing` — lift, drag and stall for gliders and aircraft; `wing::sailplane` is a ready-made training glider. `Wind::follow_sky` lets things ride the rising air of a `Sky`
   - `PhysicsWorld` (also `MetalWorld`) — all of it together. Metal frames do not feel water yet
 - `crates/ab_plants` — Plants that live:
+  - `leaf` — photosynthesis: Rubisco or light sets the pace, pores trade water for carbon, layers of sun and shade through the day
+  - `life` — what a tree does with its sugar (breathing, leaves, roots, flowers, wood, store), rest of buds, bloom, frost and hunger
   - `Tree` — grows year by year as its buds compete for light (after Palubicki et al.); oak, birch and spruce take their shapes without any outline being given, lean toward light, and remember dry years in their rings
   - `Sway` — a grown tree as up to 60 limbs of real wood that swing together; limbs break where stress passes the strength of the wood. Trees are not uprooted
   - `Meadow` — grass that bends as thin beams, so gusts run over it as waves; what rolls over it leaves a trail
@@ -61,7 +63,7 @@ A lightweight, cross-platform **3D code-first game engine** written in Rust (`wg
 - `games/wind_lab` — Four windy scenes: things falling side by side, flags with a rope and a metal sign, a street that blocks and funnels the wind, and a boat below a storm that makes its own wind and waves
 - `games/gravity_lab` — Four scenes: one throw in five gravities, a scale that reads newtons, a small planet with moons, and masses that pull each other together
 - `games/weather_lab` — Five scenes: a summer day with a glider in rising air, a weather map, one place on that map with its rain and snow, a forecast for a real place, and a thunderstorm
-- `games/plant_lab` — Four scenes: a meadow with a rolling ball, a tree from seedling to full size, a wood through the year, and a storm that breaks limbs
+- `games/plant_lab` — Five scenes: a meadow with a rolling ball, a tree from seedling to full size, a wood through the year, a storm that breaks limbs, and an orchard that blooms, leafs and grows on the sugar it makes
 - `templates/web` — Responsive WebAssembly HTML/CSS shell
 - `templates/android` — Android Studio Gradle template
 
@@ -102,7 +104,7 @@ cargo run -p ab_cli -- run --game gravity_lab --release
 # Run the weather lab (1-5 scene, Up/Down time, W winter, P place, Enter get its forecast, Space act, R restart)
 cargo run -p ab_cli -- run --game weather_lab --release
 
-# Run the plant lab (1-4 scene, Up/Down wind, W/S time, Space act, Q mow or drought, R restart)
+# Run the plant lab (1-5 scene, Up/Down wind, W/S time, Space act, Q mow or drought, R restart)
 cargo run -p ab_cli -- run --game plant_lab --release
 
 # Render the showcase to a PNG without opening a window (args: file yaw pitch distance lighting)
@@ -128,7 +130,8 @@ Muscle parameters and attachment paths in `crates/ab_animation/src/muscle_data.r
 - Gravity: surface values from NASA's planetary fact sheet. Tests compare falling times, a round orbit and floating depth with the formulas
 - Wind: roughness of land after Davenport and Wieringa; gust shares of IEC 61400-1 with von Karman's spectrum; drag coefficients from Hoerner and NASA; lift of spinning balls from Sawicki, Hubbard & Stronge. Tests compare with falling speeds of sports balls (Clanet 2015), the sheltered length behind a cube (Hearst et al. 2016) and the rhythm of swirls behind a square post
 - Weather: map after Phillips (1954); snow in the manner of Dudhia (1989); flash rates from Price & Rind (1992, 1993) and Michalon et al. (1999); fog and visibility from Kunkel (1984); glider sized like the ASK 21. Tests compare with the growth rate of theory, usual ranges of pressure, jets and sea breezes, and the glider's published glide
-- Plants: bud competition after Palubicki et al. (2009) and Borchert & Honda; light use of about 3 g/MJ from Fukai et al. (1976); water use after Priestley & Taylor (1972). Tests compare with yields of Irish pastures (Teagasc), sway frequencies of real trees (Moore & Maguire 2004), the swing of a beam, and storms that break trees (Virot et al. 2016)
+- Plants: bud competition after Palubicki et al. (2009) and Borchert & Honda; photosynthesis after Farquhar et al. (1980), Bernacchi et al. (2001), Medlyn et al. (2002, 2011) and Lin et al. (2015); leaf ageing after Wilson et al. (2001); sugar stores after Furze et al. (2019); cold and warmth for buds after Fu et al. (2012) and a review of apple cultivars (Frontiers in Horticulture 2023); water use of grass after Priestley & Taylor (1972). Tests compare with yields of Irish pastures (Teagasc), sway frequencies of real trees (Moore & Maguire 2004), the swing of a beam, and storms that break trees (Virot et al. 2016)
+- Not checked against their papers: Rubisco rates of leaves (Kattge et al. 2009), nitrogen breathing (Sitch et al. 2003) and the frost limits of apple flowers. The store of a model forest falls by over half in spring, more than the quarter measured in large trees
 - Estimates in the plants: angles, shoot lengths and shade of the species, drag and weight of leaves, how much knots weaken wood, stiffness of grass, and timing of leaves. Wood values of oak and birch were not checked against the Wood Handbook
 - Estimates in the weather: snow's fall speed and growth, melting, heat of the ground, how storms use up the contrast that feeds them, shape and flicker of lightning, the glider's inertia and drag. `weather_sample.json` is made up, not measured
 - Estimates in the wind: how pressure on slanted plates and the turning of tumbling sheets depend on angle and spin, and drag of many-sided round bodies
