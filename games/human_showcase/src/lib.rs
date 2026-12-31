@@ -125,6 +125,8 @@ pub struct HumanShowcaseGame {
     // XPBD chains that drive every hair strand through the bone palette.
     // Particles are laid out chain by chain, root first.
     hair_pbd: PbdSystem,
+    /// Wind at the head, on top of the light studio breeze.
+    wind: Wind,
 
     // Interactive lighting, shader A/B toggle, and portrait orbit camera
     lighting: LightingPreset,
@@ -167,6 +169,7 @@ impl Default for HumanShowcaseGame {
             smoothed_left_eye_rot: Quat::IDENTITY,
             smoothed_right_eye_rot: Quat::IDENTITY,
             hair_pbd: PbdSystem::new(0.18),
+            wind: Wind::new(0.0, [0.8, -0.6], 0.03, 3),
             lighting: LightingPreset::StudioPortrait,
             use_sss_skin: true,
             camera_yaw: DEFAULT_CAMERA_YAW,
@@ -224,6 +227,10 @@ impl HumanShowcaseGame {
                 true,
                 [0.0; 4],
             );
+            // A lock 1 cm wide and 12 g per meter; the chains are far heavier than hair, so they
+            // are given as much more width.
+            let heavier = 0.5 / (0.012 * self.hair_pbd.constraints.last().map_or(0.07, |c| c.rest_length));
+            self.hair_pbd.catch_wind_with_rope(&indices, 0.01 * heavier);
             for pair in indices.windows(3) {
                 self.hair_pbd
                     .add_distance_constraint(pair[0], pair[2], 0.004);
@@ -281,6 +288,10 @@ impl HumanShowcaseGame {
                 p.position = p.position.lerp(styled, HAIR_SHAPE_STIFFNESS[k - 1]);
             }
         }
+        self.wind.step(f64::from(dt), &[]);
+        // The wind's speed is that at 10 m; the head feels all of it.
+        let wind = &self.wind;
+        self.hair_pbd.blow(|p| wind.at_point(p + Vec3::Y * 10.0));
         self.hair_pbd.step(dt);
     }
 
@@ -308,6 +319,12 @@ impl HumanShowcaseGame {
     }
 
     /// Starts with the given facial proportions.
+    /// Starts with wind of this speed, m/s, in the hair.
+    pub fn with_wind(mut self, speed: f64) -> Self {
+        self.wind.speed = speed;
+        self
+    }
+
     pub fn with_proportions(mut self, standard: ProportionStandard) -> Self {
         self.proportions = standard;
         self.proportion_weights = ProportionStandard::ALL.map(|s| f32::from(u8::from(s == standard)));
@@ -650,6 +667,15 @@ impl Game for HumanShowcaseGame {
                     "StandardPbr (A/B Comparison)"
                 }
             );
+        }
+
+        if ctx.input.is_key_just_pressed(KeyCode::W) {
+            self.wind.speed = match self.wind.speed {
+                s if s < 1.0 => 4.0,
+                s if s < 5.0 => 9.0,
+                _ => 0.0,
+            };
+            ab_engine::log::info!("HumanShowcase wind -> {} m/s", self.wind.speed);
         }
 
         if ctx.input.is_key_just_pressed(KeyCode::P) {

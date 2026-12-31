@@ -53,6 +53,8 @@ pub struct Sea {
     pub choppiness: f64,
     /// Surface around each body: heights, slopes and water velocity on a 3 by 3 grid.
     patches: Vec<Option<[Spot; 9]>>,
+    /// While the sea answers to a new wind: amplitude each wave is going to, and seconds left.
+    change: Option<(Vec<f64>, f64)>,
 }
 
 /// The surface at one place.
@@ -79,7 +81,7 @@ impl Spot {
 
 impl Sea {
     pub fn calm(level: f64) -> Self {
-        Self { waves: Vec::new(), level, time: 0.0, choppiness: 0.8, patches: Vec::new() }
+        Self { waves: Vec::new(), level, time: 0.0, choppiness: 0.8, patches: Vec::new(), change: None }
     }
 
     /// Fully developed sea for a wind in m/s blowing toward `(x, z)`, made of `count` waves.
@@ -114,6 +116,42 @@ impl Sea {
             });
         }
         sea
+    }
+
+    /// Lets another wind take over within `over` seconds: its waves grow while the present ones die
+    /// down. Real seas take hours.
+    pub fn change_wind(&mut self, wind: f64, toward: [f64; 2], count: usize, over: f64, seed: u32) {
+        if let Some((goals, _)) = self.change.take() {
+            // Still changing: keep only what was to stay.
+            let mut keep = goals.iter().map(|g| *g > 0.0);
+            self.waves.retain(|_| keep.next().unwrap_or(true));
+        }
+        let new = Self::from_wind(self.level, wind, toward, count, seed);
+        let mut goals = vec![0.0; self.waves.len()];
+        for mut w in new.waves {
+            goals.push(w.amplitude);
+            w.amplitude = 0.0;
+            self.waves.push(w);
+        }
+        self.change = Some((goals, over.max(0.1)));
+    }
+
+    fn settle(&mut self, h: f64) {
+        let Some((goals, left)) = &mut self.change else { return };
+        let share = (h / *left).min(1.0);
+        for (w, goal) in self.waves.iter_mut().zip(goals.iter()) {
+            w.amplitude += (goal - w.amplitude) * share;
+        }
+        *left -= h;
+        if *left <= 0.0 {
+            self.waves.retain(|w| w.amplitude > 1e-6);
+            self.change = None;
+        }
+    }
+
+    /// Height of the surface at a body, if it is near the water.
+    pub(crate) fn surface_near(&self, body: usize) -> Option<f64> {
+        self.patches.get(body)?.as_ref().map(|p| p[4].height)
     }
 
     /// Mean height of the highest third of waves, m.
@@ -174,6 +212,7 @@ impl Sea {
     /// is taken as still, which is accurate enough for a few milliseconds.
     pub(crate) fn carry(&mut self, h: f64, refresh: bool, bodies: &mut [RigidBody]) {
         self.time += h;
+        self.settle(h);
         if refresh || self.patches.len() != bodies.len() {
             let highest: f64 = self.waves.iter().map(|w| w.amplitude).sum();
             self.patches = bodies
@@ -258,6 +297,21 @@ mod tests {
             let middle = sea.waves[32].frequency();
             assert!((middle / peak - 1.0).abs() < 0.25, "{middle} vs {peak}");
         }
+    }
+
+    #[test]
+    fn a_new_wind_takes_over() {
+        let mut sea = Sea::from_wind(0.0, 5.0, [1.0, 0.0], 16, 1);
+        sea.change_wind(12.0, [0.0, 1.0], 16, 10.0, 2);
+        let mut before = sea.significant_height();
+        for i in 0..1100 {
+            sea.carry(0.01, false, &mut []);
+            let now = sea.significant_height();
+            assert!((now - before).abs() < 0.02, "{i}");
+            before = now;
+        }
+        assert_eq!(sea.waves.len(), 16);
+        assert!((sea.significant_height() / (0.0214 * 144.0) - 1.0).abs() < 0.04);
     }
 
     #[test]

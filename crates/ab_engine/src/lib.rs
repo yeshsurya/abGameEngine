@@ -13,11 +13,13 @@ pub use log;
 
 pub mod character;
 pub mod clouds;
+pub mod cloth;
 pub mod metal;
 pub mod water;
 
 pub mod prelude {
     pub use crate::character::{muscle_mesh, skeleton_debug_mesh, Character};
+    pub use crate::cloth::cloth_mesh;
     pub use crate::clouds::{cloud_volume, LiveSky};
     pub use crate::metal::{metal_mesh, shape_mesh};
     pub use crate::water::{sea_mesh, water_mesh};
@@ -38,7 +40,7 @@ pub mod prelude {
     };
     pub use ab_physics::{
         ConvexHull, Metal, MetalFrame, MetalWorld, PhysicsWorld, RigidBody, RigidWorld, Sea, Section, Shape, Sky,
-        SkyReport, SkySetup, Sounding, Water,
+        SkyReport, SkySetup, Sounding, Water, AirFlow, Wind,
     };
     pub use ab_platform::{AppConfig, AppContext, Game};
     pub use ab_render::sky::{Atmosphere, CloudVolume, SkySettings};

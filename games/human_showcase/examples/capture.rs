@@ -2,7 +2,7 @@
 //!
 //! `cargo run --release -p human_showcase --example capture -- out.png [yaw] [pitch] [distance]
 //!  [studio|golden|scifi] [frames] [height_offset] [neutral|smile]
-//!  [average|golden|canon]`
+//!  [average|golden|canon] [wind in m/s]`
 //!
 //! Also prints how the chosen proportions measure up.
 
@@ -55,7 +55,8 @@ fn main() {
         lighting,
         expression,
     )
-    .with_proportions(proportions);
+    .with_proportions(proportions)
+    .with_wind(f64::from(num(9, 0.0)));
     let rgba = ab_engine::platform::capture_frame(&config, &mut game, num(5, 90.0) as u32)
         .expect("headless render failed");
     image::save_buffer(

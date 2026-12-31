@@ -384,6 +384,13 @@ impl Sky {
         Vec3::new(self.flow[0][c] + self.drift[0], self.flow[1][c], self.flow[2][c] + self.drift[1])
     }
 
+    /// Wind along the ground, by x and z, m/s, and the height it belongs to, m.
+    pub fn ground_wind(&self) -> (Vec<[f32; 2]>, f32) {
+        let layer = self.cells[0] * self.cells[2];
+        let wind = (0..layer).map(|c| [self.flow[0][c] + self.drift[0], self.flow[2][c] + self.drift[1]]).collect();
+        (wind, 0.5 * self.cell[1])
+    }
+
     /// Warms (in K) and dampens (as a share of the vapor) a ball of air. Starts a cloud by hand.
     pub fn add_bubble(&mut self, center: Vec3, radius: Vec3, warmth: f32, damp: f32) {
         let [nx, ny, nz] = self.cells;

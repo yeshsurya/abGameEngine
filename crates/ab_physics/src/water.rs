@@ -226,6 +226,14 @@ impl Water {
         self.min.y + column * self.cell
     }
 
+    /// Average height of the surface, for a point above or in the tank.
+    pub(crate) fn surface_near(&self, p: DVec3) -> Option<f64> {
+        let (low, high) = self.bounds();
+        let p = p.as_vec3();
+        let inside = p.x > low.x && p.x < high.x && p.z > low.z && p.z < high.z && p.y > low.y;
+        inside.then(|| f64::from(low.y + self.volume() / ((high.x - low.x) * (high.z - low.z))))
+    }
+
     /// Cells far enough under water that no surface is near, by index as in [`Self::cell_at`].
     /// `layers` is how many full cells must lie on every side.
     pub fn deep_cells(&self, layers: usize) -> Vec<bool> {

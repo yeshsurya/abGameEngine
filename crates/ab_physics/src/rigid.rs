@@ -3,6 +3,7 @@
 //! Contacts are found with the separating-axis test and solved with soft, warm-started impulses
 //! over small substeps, following Erin Catto's "Solver2D" (soft step). Everything is `f64`.
 
+use crate::air::Skin;
 use ab_math::{DMat3, DQuat, DVec3};
 
 use crate::material::Metal;
@@ -190,6 +191,8 @@ pub struct RigidBody {
     volume: f64,
     /// Points spread evenly through the shape, in body axes; used for floating.
     samples: Vec<DVec3>,
+    /// Its surface as the air sees it.
+    skin: Skin,
     resting: f64,
     asleep: bool,
 }
@@ -235,6 +238,7 @@ impl RigidBody {
             reach: core.hull.points.iter().map(|p| p.length()).fold(0.0, f64::max) + core.radius,
             volume,
             samples,
+            skin: Skin::new(&shape),
             shape,
             metal,
             position: position + rotation * offset,
@@ -272,6 +276,10 @@ impl RigidBody {
             let p = self.position + self.rotation * *p;
             (low.min(p - r), high.max(p + r))
         })
+    }
+
+    pub(crate) fn skin(&self) -> &Skin {
+        &self.skin
     }
 
     pub(crate) fn samples(&self) -> &[DVec3] {

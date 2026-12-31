@@ -57,6 +57,19 @@ pub struct DistanceConstraint {
     pub compliance: f32,
 }
 
+/// Air density, kg/m^3.
+const AIR: f32 = 1.225;
+
+/// Things that catch the wind: triangles of cloth and pieces of rope or hair.
+#[derive(Debug, Clone, Default)]
+pub struct Sail {
+    pub triangles: Vec<[usize; 3]>,
+    /// Two particles and the thickness between them, m.
+    pub strands: Vec<(usize, usize, f32)>,
+    /// Air velocity at each particle, m/s; still air where missing.
+    air: Vec<Vec3>,
+}
+
 /// Level 2 simulation world supporting granular piles, cloth, ropes, and 3D soft-bodies.
 pub struct PbdSystem {
     pub particles: Vec<PbdParticle>,
@@ -70,6 +83,8 @@ pub struct PbdSystem {
     pub enable_particle_collisions: bool,
     pub particle_restitution: f32,
     pub time: f32,
+    /// What catches the wind set by [`Self::blow`].
+    pub sail: Sail,
     grid: SpatialHashGrid,
     neighbor_scratch: Vec<usize>,
     rng: ParticleRng,
@@ -95,6 +110,7 @@ impl PbdSystem {
             enable_particle_collisions: true,
             particle_restitution: 0.35,
             time: 0.0,
+            sail: Sail::default(),
             grid: SpatialHashGrid::new(grid_cell_size),
             neighbor_scratch: Vec::with_capacity(64),
             rng: ParticleRng::default(),
@@ -104,6 +120,85 @@ impl PbdSystem {
     pub fn clear(&mut self) {
         self.particles.clear();
         self.constraints.clear();
+        self.sail = Sail::default();
+    }
+
+    /// Makes the cloth from [`Self::spawn_cloth`] catch the wind.
+    pub fn catch_wind_with_cloth(&mut self, cloth: &[usize], cols: usize) {
+        for r in 0..(cloth.len() / cols).saturating_sub(1) {
+            for c in 0..cols - 1 {
+                let [a, b, d, e] = [r * cols + c, r * cols + c + 1, (r + 1) * cols + c, (r + 1) * cols + c + 1].map(|i| cloth[i]);
+                // Alternate the diagonal, or the cloth would favor one direction.
+                if (r + c) % 2 == 0 {
+                    self.sail.triangles.extend([[a, d, b], [b, d, e]]);
+                } else {
+                    self.sail.triangles.extend([[a, d, e], [a, e, b]]);
+                }
+            }
+        }
+    }
+
+    /// Makes a rope or lock of hair catch the wind as if it were `thickness` meters wide.
+    pub fn catch_wind_with_rope(&mut self, rope: &[usize], thickness: f32) {
+        self.sail.strands.extend(rope.windows(2).map(|w| (w[0], w[1], thickness)));
+    }
+
+    /// Sets the wind, m/s, by place. Call once per frame before [`Self::step`]; the forces follow
+    /// the cloth in between. Slack cloth trails and shakes in gusts; it has no flutter of its own
+    /// in perfectly even wind.
+    pub fn blow(&mut self, wind: impl Fn(Vec3) -> Vec3) {
+        self.sail.air.clear();
+        self.sail.air.extend(self.particles.iter().map(|p| wind(p.position)));
+    }
+
+    /// Velocity that the wind adds to each particle in a step.
+    fn catch_wind(&mut self, dt: f32) {
+        let sail = &self.sail;
+        if sail.triangles.is_empty() && sail.strands.is_empty() {
+            return;
+        }
+        let air = |i: usize| sail.air.get(i).copied().unwrap_or(Vec3::ZERO);
+        let mut push = vec![Vec3::ZERO; self.particles.len()];
+        // How fast each particle would come to rest in the air, kg/s.
+        let mut grip = vec![0.0_f32; self.particles.len()];
+        for t in &sail.triangles {
+            let [a, b, c] = t.map(|i| &self.particles[i]);
+            let v = (air(t[0]) - a.velocity + air(t[1]) - b.velocity + air(t[2]) - c.velocity) / 3.0;
+            let double = (b.position - a.position).cross(c.position - a.position);
+            let (size, speed) = (double.length(), v.length());
+            if size < 1e-9 || speed < 1e-4 {
+                continue;
+            }
+            let n = double / size;
+            let area = 0.5 * size;
+            let across = v.dot(n);
+            let sine = 1.9 * across.abs() / speed;
+            // As a flat plate: 1.17 square to the wind, reached early; and a little rubbing.
+            let press = 1.17 * sine / (1.0 + sine.powi(4)).powf(0.25);
+            let strength = 0.5 * AIR * speed * area;
+            let f = n * (across.signum() * press * strength * speed) + (v - n * across) * (0.02 * strength);
+            for i in t {
+                push[*i] += f / 3.0;
+                grip[*i] += 2.0 * strength / 3.0;
+            }
+        }
+        for &(i, j, thickness) in &sail.strands {
+            let (a, b) = (&self.particles[i], &self.particles[j]);
+            let along = b.position - a.position;
+            let length = along.length();
+            let v = (air(i) - a.velocity + air(j) - b.velocity) * 0.5;
+            let across = v - along * (v.dot(along) / (length * length).max(1e-9));
+            // 1.2: a long round rod.
+            let strength = 0.5 * AIR * 1.2 * thickness * length * across.length();
+            for i in [i, j] {
+                push[i] += across * strength * 0.5;
+                grip[i] += strength;
+            }
+        }
+        for ((p, f), g) in self.particles.iter_mut().zip(push).zip(grip) {
+            // Air can stop light cloth within a step, but not throw it back.
+            p.velocity += f * (p.inv_mass * dt / (1.0 + g * p.inv_mass * dt));
+        }
     }
 
     pub fn add_particle(&mut self, p: PbdParticle) -> usize {
@@ -381,6 +476,8 @@ impl PbdSystem {
         for _ in 0..substeps {
             self.time += sub_dt;
 
+            self.catch_wind(sub_dt);
+
             // 1. Predict positions via symplectic Euler
             for p in &mut self.particles {
                 p.prev_position = p.position;
@@ -552,5 +649,60 @@ impl PbdSystem {
                 },
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A flag of 1.5 by 0.9 m and 0.2 kg/m^2, held along its short side.
+    fn flag(wind: f32) -> PbdSystem {
+        let mut s = PbdSystem::new(0.2);
+        s.enable_particle_collisions = false;
+        let (cols, rows, spacing) = (16, 10, 0.1);
+        let cloth = s.spawn_cloth(Vec3::Y * 5.0, cols, rows, spacing, 0.01, 1e-7, false, [1.0; 4], [1.0; 4]);
+        for (i, id) in cloth.iter().enumerate() {
+            s.particles[*id].inv_mass = if i % cols == 0 { 0.0 } else { 1.0 / (0.2 * spacing * spacing) };
+        }
+        s.catch_wind_with_cloth(&cloth, cols);
+        for i in 0..360 {
+            // A light sway stands for gusts.
+            let sway = (i as f32 * 0.11).sin() * (0.3 + 0.12 * wind);
+            s.blow(|_| Vec3::new(wind, 0.0, sway));
+            s.step(1.0 / 60.0);
+        }
+        s
+    }
+
+    #[test]
+    fn a_flag_hangs_in_calm_air_and_flies_in_wind() {
+        // The free corner: straight below the pole side when it hangs, out when it flies.
+        let corner = |s: &PbdSystem| s.particles[15].position - s.particles[0].position;
+        let (calm, windy) = (corner(&flag(0.0)), corner(&flag(12.0)));
+        assert!(calm.x < 0.6 && calm.y < -0.9, "{calm}");
+        assert!(windy.x > 1.2 && windy.y > -0.8, "{windy}");
+        // Cloth does not stretch much.
+        assert!(windy.length() < 1.6, "{windy}");
+    }
+
+    #[test]
+    fn a_rope_leans_with_the_wind() {
+        // Drag against weight sets the angle.
+        let mut s = PbdSystem::new(0.2);
+        s.enable_particle_collisions = false;
+        let rope = s.spawn_rope(Vec3::Y * 3.0, Vec3::Y, 10, 0.01, 0.0, true, [1.0; 4]);
+        for id in &rope[1..] {
+            s.particles[*id].inv_mass = 1.0 / 0.02;
+        }
+        s.catch_wind_with_rope(&rope, 0.01);
+        for _ in 0..900 {
+            s.blow(|_| Vec3::X * 6.0);
+            s.step(1.0 / 60.0);
+        }
+        let end = s.particles[rope[10]].position - Vec3::Y * 3.0;
+        // Per meter: weight 0.98 N, drag 0.265 N times the square of the cosine of the angle.
+        let angle = (end.x / -end.y).atan();
+        assert!((angle - 0.25).abs() < 0.05, "{angle}");
     }
 }

@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use ab_engine::clouds::sky_settings;
 use ab_engine::math::{DQuat, DVec3};
 use ab_engine::physics::material::MILD_STEEL;
+use ab_engine::physics::roughness;
 use ab_engine::prelude::*;
 use ab_engine::render::pbr_human::{HumanDrawCall, HumanLightRig, HumanMaterial, HumanMeshData, SkinnedVertex};
 
@@ -240,6 +241,7 @@ impl WaterLabGame {
 
     fn build_sea(&mut self) {
         self.world = PhysicsWorld::with_sea(Sea::from_wind(0.0, self.wind, [0.9, 0.44], 28, 11));
+        self.world.wind = Some(Wind::new(self.wind, [0.9, 0.44], roughness::OPEN_SEA, 3));
         self.add(Self::boat(), BOAT, DVec3::new(0.0, 0.3, 0.0), DQuat::from_rotation_y(0.4), paint([0.62, 0.05, 0.04], 0.65));
         for i in 0..3 {
             let at = DVec3::new(-2.6 + f64::from(i) * 0.4, 0.8, 2.6 - 1.4 * f64::from(i));
@@ -287,10 +289,11 @@ impl WaterLabGame {
     fn blow(&mut self, change: f64) {
         self.wind = (self.wind + change).clamp(0.0, 14.0);
         if let Some(sea) = &mut self.world.sea {
-            // The same waves grow or shrink, so the sea does not jump much.
-            let time = sea.time;
-            *sea = Sea::from_wind(0.0, self.wind, [0.9, 0.44], 28, 11);
-            sea.time = time;
+            // Real seas take hours to answer; this one takes seconds.
+            sea.change_wind(self.wind, [0.9, 0.44], 28, 12.0, self.frame);
+        }
+        if let Some(wind) = &mut self.world.wind {
+            wind.speed = self.wind;
         }
     }
 

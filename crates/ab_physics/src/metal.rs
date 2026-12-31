@@ -18,6 +18,7 @@
 
 use ab_math::{DMat3, DQuat, DVec3};
 
+use crate::wind::Wind;
 use crate::material::{Failure, Metal, ROOM_TEMPERATURE, WORK_TO_HEAT};
 use crate::rigid::{RigidBody, GRAVITY};
 
@@ -166,6 +167,8 @@ pub struct Node {
     pub temperature: f64,
     /// Distance at which other bodies touch it, m.
     pub radius: f64,
+    /// Push of the wind, N.
+    wind: DVec3,
 }
 
 /// Permanent changes and damage of one element.
@@ -313,6 +316,7 @@ impl MetalFrame {
             heating: 0.0,
             temperature: ROOM_TEMPERATURE,
             radius: 0.0,
+            wind: DVec3::ZERO,
         });
         self.nodes.len() - 1
     }
@@ -688,6 +692,51 @@ impl MetalFrame {
         self.advance(h, bodies, floor, 0);
     }
 
+    /// Works out how the wind pushes on bars and sheets, until the next call.
+    pub(crate) fn feel(&mut self, wind: &Wind) {
+        let mut push = vec![DVec3::ZERO; self.nodes.len()];
+        let half = 0.5 * crate::air::DENSITY;
+        for p in &self.panels {
+            let [a, b, c, d] = p.map(|i| self.nodes[i]);
+            let middle = (a.position + b.position + c.position + d.position) / 4.0;
+            let v = wind.at(middle) - (a.velocity + b.velocity + c.velocity + d.velocity) / 4.0;
+            let area = (c.position - a.position).cross(d.position - b.position) * 0.5;
+            let (size, speed) = (area.length(), v.length());
+            if size > 0.0 && speed > 0.0 {
+                let n = area / size;
+                let sine = v.dot(n) / speed;
+                // 1.17: a square plate.
+                let f = n * (half * 1.17 * size * speed * speed * crate::air::by_angle(sine.abs()) * sine.signum());
+                for i in p {
+                    push[*i] += f / 4.0;
+                }
+            }
+        }
+        for e in &self.elements {
+            if e.broken || matches!(e.section.profile, Profile::Strip { .. }) {
+                continue;
+            }
+            let [a, b] = e.nodes.map(|i| self.nodes[i]);
+            let along = (b.position - a.position).normalize_or_zero();
+            let v = wind.at((a.position + b.position) / 2.0) - (a.velocity + b.velocity) / 2.0;
+            let across = v - along * v.dot(along);
+            // Long bars: about 1.2 round, 2 with sharp edges.
+            let drag = if matches!(e.section.profile, Profile::Round { .. }) { 1.2 } else { 2.0 };
+            let width = 2.0 * e.section.reach[0].max(e.section.reach[1]);
+            let f = across * (half * drag * width * e.length * across.length());
+            for i in e.nodes {
+                push[i] += f / 2.0;
+            }
+        }
+        // A breeze that a frame does not notice should not keep it awake.
+        let weight: f64 = self.nodes.iter().map(|n| n.mass).sum::<f64>() * self.gravity.length();
+        let total: f64 = push.iter().map(|f| f.length()).sum();
+        let felt = total > 0.02 * weight;
+        for (n, f) in self.nodes.iter_mut().zip(push) {
+            n.wind = if felt { f } else { DVec3::ZERO };
+        }
+    }
+
     /// One step, split in two up to three times over when a blow is too violent to solve at once.
     fn advance(&mut self, h: f64, bodies: &mut [RigidBody], floor: Option<f64>, splits: u32) {
         let contacts = self.contacts(h, bodies, floor);
@@ -697,7 +746,7 @@ impl MetalFrame {
                 !b.is_asleep() && b.velocity_at(c.at).length() > 0.02
             })
         });
-        let loads: DVec3 = self.nodes.iter().map(|n| n.force).sum();
+        let loads: DVec3 = self.nodes.iter().map(|n| n.force + n.wind).sum();
         if moved || loads != self.loads || self.nodes.iter().any(|n| n.heating > 0.0) {
             self.wake();
             self.loads = loads;
@@ -879,7 +928,7 @@ impl MetalFrame {
             .zip(first.iter().zip(v))
             .map(|(n, (v0, v))| {
                 Six(
-                    (self.gravity * n.mass + n.force - v.0 * (n.mass * AIR_DRAG)) * h - (v.0 - v0.0) * n.mass,
+                    (self.gravity * n.mass + n.force + n.wind - v.0 * (n.mass * AIR_DRAG)) * h - (v.0 - v0.0) * n.mass,
                     v.1 * (-n.inertia * AIR_DRAG * h) - (v.1 - v0.1) * n.inertia,
                 )
             })
@@ -1360,6 +1409,31 @@ mod tests {
         // Below it the push is only amplified: 0.082% of the length by about 1 / (1 - 0.85).
         assert!((0.004..0.0065).contains(&lean(0.85)), "{}", lean(0.85));
         assert!(lean(1.15) > 0.4, "{}", lean(1.15));
+    }
+
+    #[test]
+    fn a_gale_bends_a_sign_that_a_breeze_does_not() {
+        // A sheet of aluminum, 1 mm thick and 0.8 m high, clamped along its lower edge.
+        for (speed, bends) in [(8.0, false), (50.0, true)] {
+            let mut f = MetalFrame::new(ALUMINUM);
+            let nodes = f.add_sheet(DVec3::Y, (DVec3::X * 0.6, DVec3::Y * 0.8), (3, 4), 0.001);
+            for n in nodes {
+                if f.nodes[n].position.y < 1.01 {
+                    f.nodes[n].hold = Hold { position: true, rotation: true };
+                }
+            }
+            let mut wind = Wind::new(speed, [0.0, 1.0], crate::roughness::GRASS, 1);
+            wind.gustiness = 0.0;
+            for _ in 0..90 {
+                f.feel(&wind);
+                for _ in 0..8 {
+                    f.substep(1.0 / 480.0, &mut [], None);
+                }
+            }
+            let bent = f.elements.iter().map(|e| e.wear.strain).fold(0.0, f64::max);
+            assert_eq!(bent > 1e-3, bends, "{speed}: {bent}");
+            assert!(f.nodes.iter().all(|n| n.position.z > -0.01));
+        }
     }
 
     #[test]

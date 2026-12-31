@@ -99,6 +99,8 @@ struct Moment {
     time: f64,
     volume: Arc<CloudVolume>,
     report: SkyReport,
+    /// Wind along the ground and its height.
+    wind: (Vec<[f32; 2]>, f32),
 }
 
 /// Works out moments one after another.
@@ -119,6 +121,7 @@ impl Worker {
             time: self.sky.time,
             volume: Arc::new(cloud_volume(&self.sky, self.sun)),
             report: self.sky.report(),
+            wind: self.sky.ground_wind(),
         }
     }
 }
@@ -239,6 +242,26 @@ impl LiveSky {
             ctx.set_clouds(Some([past.volume.clone(), next.volume.clone()]));
         }
         Some((((self.clock - past.time) / (next.time - past.time).max(1e-6)) as f32).clamp(0.0, 1.0))
+    }
+
+    /// Wind near the ground below the clouds at a place, m/s, and its height, m; for
+    /// [`ab_physics::Wind::follow`]. `None` while the sky settles.
+    pub fn ground_wind(&self, x: f32, z: f32) -> Option<(Vec3, f32)> {
+        let (a, b) = (self.past.as_ref()?, self.next.as_ref()?);
+        let blend = (((self.clock - a.time) / (b.time - a.time).max(1e-6)) as f32).clamp(0.0, 1.0);
+        let v = &b.volume;
+        let [nx, nz] = [v.size[0] as usize, v.size[1] as usize];
+        let offset = |i: usize| a.volume.offset[i] + (v.offset[i] - a.volume.offset[i]) * blend;
+        let gx = (x - offset(0)) / v.extent.x * nx as f32 - 0.5;
+        let gz = (z - offset(1)) / v.extent.z * nz as f32 - 0.5;
+        let (fx, fz) = (gx.floor(), gz.floor());
+        let at = |i: i32, k: i32| {
+            let c = (fx as i32 + i).rem_euclid(nx as i32) as usize + nx * (fz as i32 + k).rem_euclid(nz as i32) as usize;
+            let (p, q) = (a.wind.0[c], b.wind.0[c]);
+            Vec3::new(p[0] + (q[0] - p[0]) * blend, 0.0, p[1] + (q[1] - p[1]) * blend)
+        };
+        let row = |k: i32| at(0, k).lerp(at(1, k), gx - fx);
+        Some((row(0).lerp(row(1), gz - fz), b.wind.1))
     }
 
     /// Minutes that have passed in the sky.

@@ -19,6 +19,7 @@ members = [
     "games/metal_lab",
     "games/water_lab",
     "games/cloud_lab",
+    "games/wind_lab",
 ]
 
 [workspace.package]

@@ -6,6 +6,8 @@ use crate::metal::MetalFrame;
 use crate::rigid::{RigidBody, RigidWorld};
 use crate::sea::Sea;
 use crate::water::{Push, Water};
+use crate::wind::Wind;
+use crate::air::{blow, Gusts, DRY};
 
 /// Everything that moves, collides, bends and flows.
 #[derive(Clone, Debug, Default)]
@@ -15,6 +17,9 @@ pub struct PhysicsWorld {
     /// Tanks and pools. Rigid bodies float in them; metal frames do not feel water yet.
     pub waters: Vec<Water>,
     pub sea: Option<Sea>,
+    /// Air that moves and slows things. Without it they move as in a vacuum.
+    pub wind: Option<Wind>,
+    gusts: Gusts,
     pushes: Vec<Push>,
 }
 
@@ -30,6 +35,11 @@ impl PhysicsWorld {
         let mut world = Self { sea: Some(sea), ..Default::default() };
         world.rigid.floor = false;
         world
+    }
+
+    /// Scene on flat ground with this wind.
+    pub fn with_wind(wind: Wind) -> Self {
+        Self { wind: Some(wind), ..Default::default() }
     }
 
     pub fn add_body(&mut self, body: RigidBody) -> usize {
@@ -64,6 +74,12 @@ impl PhysicsWorld {
             let falling = Push { other: (self.rigid.gravity, DVec3::ZERO), ..Default::default() };
             self.pushes.resize(self.rigid.bodies.len(), falling);
         }
+        if let Some(wind) = &mut self.wind {
+            wind.step(dt, &self.rigid.bodies);
+            for frame in &mut self.frames {
+                frame.feel(wind);
+            }
+        }
         for _ in 0..parts {
             let before = self.press(part);
             for k in 0..n {
@@ -79,6 +95,16 @@ impl PhysicsWorld {
                 }
                 if let Some(sea) = &mut self.sea {
                     sea.carry(h, k % 4 == 0, &mut self.rigid.bodies);
+                }
+                if let Some(wind) = &self.wind {
+                    if k % 4 == 0 || self.gusts.at.len() != self.rigid.bodies.len() {
+                        self.gusts.look(wind, &self.rigid.bodies);
+                    }
+                    for (i, b) in self.rigid.bodies.iter_mut().enumerate() {
+                        let surface = self.sea.as_ref().and_then(|s| s.surface_near(i)).unwrap_or(DRY);
+                        let surface = self.waters.iter().filter_map(|w| w.surface_near(b.position)).fold(surface, f64::max);
+                        blow(b, self.gusts.at[i], surface, h);
+                    }
                 }
                 self.rigid.substep(h);
             }
