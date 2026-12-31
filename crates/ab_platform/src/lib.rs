@@ -5,7 +5,7 @@ use std::sync::Arc;
 use ab_ecs::{DrawItem, Scene};
 use ab_input::{InputState, KeyCode, PointerButton};
 use ab_math::{Camera3D, Vec2};
-use ab_render::pbr_human::{HumanDrawCall, HumanLightRig, HumanMeshData, SkinnedVertex};
+use ab_render::pbr_human::{GroundLight, HumanDrawCall, HumanLightRig, HumanMeshData, SkinnedVertex};
 use ab_render::sky::{CloudVolume, SkySettings};
 use ab_render::Renderer;
 use web_time::Instant;
@@ -58,6 +58,7 @@ pub struct AppContext {
     human_draws: Vec<HumanDrawCall>,
     human_light_rig: HumanLightRig,
     sky: Option<SkySettings>,
+    ground_light: Option<GroundLight>,
     clouds: Option<[Arc<CloudVolume>; 2]>,
     clouds_changed: bool,
 }
@@ -81,6 +82,7 @@ impl AppContext {
             human_draws: Vec::new(),
             human_light_rig: HumanLightRig::studio_portrait(),
             sky: None,
+            ground_light: None,
             clouds: None,
             clouds_changed: false,
         }
@@ -132,6 +134,11 @@ impl AppContext {
         self.sky = sky;
     }
 
+    /// Dims the sun over a part of the ground for this frame, as smoke does.
+    pub fn set_ground_light(&mut self, light: Option<GroundLight>) {
+        self.ground_light = light;
+    }
+
     /// Sets the clouds of the sky: an earlier and a later state that `SkySettings::blend` goes
     /// between. `None` removes them.
     pub fn set_clouds(&mut self, clouds: Option<[Arc<CloudVolume>; 2]>) {
@@ -141,6 +148,7 @@ impl AppContext {
 
     fn send_sky(&mut self, renderer: &mut Renderer) {
         renderer.set_sky(self.sky);
+        renderer.set_ground_light(self.ground_light.take());
         if self.clouds_changed {
             self.clouds_changed = false;
             renderer.set_clouds(self.clouds.as_ref().map(|[a, b]| (&**a, &**b)));

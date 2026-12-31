@@ -26,7 +26,7 @@ pub mod prelude {
     pub use crate::cloth::cloth_mesh;
     pub use crate::clouds::{cloud_volume, LiveSky};
     pub use crate::metal::{metal_mesh, shape_mesh};
-    pub use crate::timber::{beam_mesh, fire_mesh, timber_draw, timber_look, timber_mesh};
+    pub use crate::timber::{beam_mesh, fire_mesh, smoke_shadow, timber_draw, timber_look, timber_mesh};
     pub use crate::water::{sea_mesh, water_mesh};
     pub use ab_animation::{
         AnimationClip, AnimationPlayer, BmiClass, BodyComposition, BodyProfile, Drive, FacialExpression, FacialRig, FaceLandmarks, HumanBone,

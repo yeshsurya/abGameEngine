@@ -15,7 +15,7 @@ struct SceneUniform {
     rim_color: vec4<f32>,      // xyz = color, w = intensity
     ambient_sky: vec4<f32>,    // xyz = sky color, w = exposure
     ambient_ground: vec4<f32>, // xyz = ground color, w = pixel size for hair
-    cloud_shadow: vec4<f32>,   // corner x and z, 1 / size in x and z; zero size = no clouds
+    cloud_shadow: vec4<f32>,   // corner x and z, 1 / size in x and z; zero size = no clouds, negative = does not repeat
     fire: vec4<f32>,           // place of a fire and its strength, 0 = none
 };
 
@@ -336,9 +336,12 @@ fn eval_hair_light(
 
 // Share of sunlight that clouds let through. Samples in every case, as WebGL2 likes it.
 fn cloud_light(p: vec3<f32>) -> f32 {
-    let uv = (p.xz - scene.cloud_shadow.xy) * scene.cloud_shadow.zw;
+    let uv = (p.xz - scene.cloud_shadow.xy) * abs(scene.cloud_shadow.zw);
     let light = textureSampleLevel(cloud_shadow_map, linear_sampler, uv, 0.0).r;
-    return select(1.0, light, scene.cloud_shadow.z > 0.0);
+    // The map of a sky repeats; that of smoke (negative) ends at its edge.
+    let away = abs(uv - vec2<f32>(0.5));
+    let past = scene.cloud_shadow.z < 0.0 && max(away.x, away.y) > 0.49;
+    return select(light, 1.0, past || scene.cloud_shadow.z == 0.0);
 }
 
 fn aces_filmic(x: vec3<f32>) -> vec3<f32> {

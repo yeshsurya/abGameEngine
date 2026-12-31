@@ -2,8 +2,9 @@
 
 use ab_math::{Mat4, Quat, Vec3};
 use ab_physics::fire::{Spark, Tongue};
-use ab_physics::{MetalFrame, Timber};
-use ab_render::pbr_human::{HumanDrawCall, HumanMaterial, HumanMeshData, SkinnedVertex};
+use ab_physics::smoke::Puff;
+use ab_physics::{MetalFrame, Smoke, Timber};
+use ab_render::pbr_human::{GroundLight, HumanDrawCall, HumanMaterial, HumanMeshData, SkinnedVertex};
 
 fn vertex(position: Vec3, normal: Vec3, tangent: [f32; 4], uv: [f32; 2]) -> SkinnedVertex {
     SkinnedVertex { position: position.to_array(), normal: normal.to_array(), tangent, uv, joints: [0; 4], weights: [1.0, 0.0, 0.0, 0.0] }
@@ -142,48 +143,102 @@ pub fn timber_draw(mesh: usize, timber: &Timber, place: Mat4, seed: f32, time: f
     HumanDrawCall { mesh_id: mesh, model: place, material: timber_look(timber, seed, time), bone_matrices: Vec::new() }
 }
 
-/// A puff of smoke: place, size, m, how thick it is, 0..1, and a random number.
-pub type Puff = (Vec3, f32, f32, f32);
+/// Sunlight on a map of the ground under smoke, for `AppContext::set_ground_light`.
+pub fn smoke_shadow(smoke: &Smoke, sun: Vec3, middle: Vec3, size: f32, count: usize) -> GroundLight {
+    let corner = [middle.x - size / 2.0, middle.z - size / 2.0];
+    let light = smoke.ground_light(sun, corner, size, count);
+    GroundLight { count: count as u32, corner, size, light: light.into_iter().map(|v| (v * 255.0) as u8).collect() }
+}
 
-/// Flames, smoke and sparks as seen from `eye`, for [`HumanMaterial::fire`].
-pub fn fire_mesh(tongues: &[Tongue], puffs: &[Puff], sparks: &[Spark], eye: Vec3) -> HumanMeshData {
-    let mut mesh = HumanMeshData { vertices: Vec::new(), indices: Vec::new() };
-    let mut sheet = |corners: [Vec3; 4], kind: [f32; 3], size: [f32; 2]| {
-        let base = mesh.vertices.len() as u32;
-        for (p, uv) in corners.into_iter().zip([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]) {
-            mesh.vertices.push(vertex(p, Vec3::from(kind), [size[0], size[1], 0.0, 1.0], uv));
-        }
-        mesh.indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
-    };
-    // The farthest first.
-    let mut clouds: Vec<&Puff> = puffs.iter().collect();
-    clouds.sort_by(|a, b| b.0.distance(eye).total_cmp(&a.0.distance(eye)));
-    for (at, size, thick, seed) in clouds {
-        let toward = (eye - *at).normalize_or(Vec3::Z);
-        let turn = Quat::from_axis_angle(toward, seed * std::f32::consts::TAU);
-        let side = turn * toward.any_orthonormal_vector() * *size;
-        let up = toward.cross(side);
-        sheet([*at - side - up, *at + side - up, *at + side + up, *at - side + up], [1.0, *thick, *seed], [*size, *size]);
+/// How much sun gets to each puff through the others.
+fn sun_on(smoke: &Smoke, sun: Vec3) -> Vec<f32> {
+    let sun = sun.as_dvec3().normalize_or(ab_math::DVec3::Y);
+    let depth: Vec<f64> = smoke.puffs.iter().map(|p| p.depth()).collect();
+    smoke
+        .puffs
+        .iter()
+        .map(|p| {
+            let lost: f64 = smoke
+                .puffs
+                .iter()
+                .zip(&depth)
+                .map(|(q, d)| {
+                    let to = q.position - p.position;
+                    let along = to.dot(sun);
+                    let off = (to - sun * along).length_squared() / (q.radius * q.radius);
+                    if along < -q.radius || off > 6.0 { 0.0 } else { d * (-off).exp() * (0.5 + 0.5 * (along / q.radius).min(1.0)) }
+                })
+                .sum();
+            // Light that is only bent a little goes on.
+            (-0.4 * lost).exp() as f32
+        })
+        .collect()
+}
+
+/// Adds a flat sheet and returns its corners.
+fn sheet(mesh: &mut HumanMeshData, corners: [Vec3; 4], kind: [f32; 3], size: [f32; 2]) -> &mut [SkinnedVertex] {
+    let base = mesh.vertices.len();
+    for (p, uv) in corners.into_iter().zip([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]) {
+        mesh.vertices.push(vertex(p, Vec3::from(kind), [size[0], size[1], 0.0, 1.0], uv));
     }
-    let mut flames: Vec<&Tongue> = tongues.iter().collect();
-    let middle = |t: &Tongue| ((t.from + t.to) / 2.0).as_vec3();
-    flames.sort_by(|a, b| middle(b).distance(eye).total_cmp(&middle(a).distance(eye)));
-    for (i, t) in flames.into_iter().enumerate() {
-        let (from, to, tip) = (t.from.as_vec3(), t.to.as_vec3(), t.tip.as_vec3());
-        let foot = (from + to) / 2.0;
-        let rise = tip - foot;
-        let toward = (eye - foot).normalize_or(Vec3::Z);
-        let across = rise.cross(toward).normalize_or(Vec3::X);
-        // As wide as the piece looks from here, and the flame itself.
-        let half = ((to - from).dot(across).abs() / 2.0 + t.width as f32 * 0.8).max(0.25 * rise.length().min(0.5));
-        // Several sheets one behind the other give it depth.
-        for k in 0..3 {
-            let seed = random(i as u32 * 3 + k + 1);
-            let back = toward * (k as f32 - 1.0) * (t.width as f32 * 0.5 + (to - from).dot(toward).abs() * 0.3);
-            let shift = across * (seed - 0.5) * half * 0.4;
-            let tall = rise * (1.25 + 0.35 * seed);
-            let low = foot + back + shift - rise * 0.05;
-            sheet([low - across * half, low + across * half, low + across * half + tall, low - across * half + tall], [0.0, 0.8, seed], [half * 2.0, tall.length()]);
+    mesh.indices.extend([0, 1, 2, 0, 2, 3].map(|i| base as u32 + i));
+    &mut mesh.vertices[base..]
+}
+
+fn smoke_sheet(mesh: &mut HumanMeshData, p: &Puff, stays: f32, sun: f32, eye: Vec3, look: Vec3) {
+    let (at, size) = (p.position.as_vec3(), 2.0 * p.radius as f32);
+    // Whoever stands in a puff has about half of it before the eyes.
+    let near = (at.distance(eye) / size.max(0.05)).min(1.0);
+    let at = at.lerp(eye + look * size * 0.5, 1.0 - near);
+    let thick = p.depth() as f32 * stays * (0.5 + 0.5 * near);
+    if thick < 0.003 {
+        return;
+    }
+    let toward = (eye - at).normalize_or(Vec3::Z);
+    let turn = Quat::from_axis_angle(toward, (p.seed - 0.5) * 1.2);
+    let side = turn * Vec3::Y.cross(toward).normalize_or(Vec3::X) * size;
+    let up = toward.cross(side);
+    let (all, _) = p.mix.shade(p.droplets);
+    let [r, g, b] = p.mix.whiteness(p.droplets);
+    for v in sheet(mesh, [at - side - up, at + side - up, at + side + up, at - side + up], [1.0, thick, p.seed], [size, size]) {
+        (v.tangent[2], v.tangent[3], v.weights) = ((all[0] / all[1]) as f32, (all[2] / all[1]) as f32, [r, g, b, sun]);
+    }
+}
+
+fn flame_sheets(mesh: &mut HumanMeshData, t: &Tongue, number: u32, eye: Vec3) {
+    let (from, to, tip) = (t.from.as_vec3(), t.to.as_vec3(), t.tip.as_vec3());
+    let foot = (from + to) / 2.0;
+    let rise = tip - foot;
+    let toward = (eye - foot).normalize_or(Vec3::Z);
+    let across = rise.cross(toward).normalize_or(Vec3::X);
+    // As wide as the piece looks from here, and the flame itself.
+    let half = ((to - from).dot(across).abs() / 2.0 + t.width as f32 * 0.8).max(0.25 * rise.length().min(0.5));
+    // Several sheets one behind the other give it depth.
+    for k in 0..3 {
+        let seed = random(number * 3 + k + 1);
+        let back = toward * (k as f32 - 1.0) * (t.width as f32 * 0.5 + (to - from).dot(toward).abs() * 0.3);
+        let shift = across * (seed - 0.5) * half * 0.4;
+        let tall = rise * (1.25 + 0.35 * seed);
+        let low = foot + back + shift - rise * 0.05;
+        sheet(mesh, [low - across * half, low + across * half, low + across * half + tall, low - across * half + tall], [0.0, 0.8, seed], [half * 2.0, tall.length()]);
+    }
+}
+
+/// Flames, smoke and sparks as seen from `eye`, for [`HumanMaterial::fire`]. `sun` points to the sun, and `look` is
+/// where the eye looks.
+pub fn fire_mesh(tongues: &[Tongue], smoke: &Smoke, sparks: &[Spark], sun: Vec3, eye: Vec3, look: Vec3) -> HumanMeshData {
+    let mut mesh = HumanMeshData { vertices: Vec::new(), indices: Vec::new() };
+    let bright = sun_on(smoke, sun);
+    // Flames and smoke hide each other, so all are drawn from the farthest on.
+    let mut order: Vec<(f32, usize, bool)> = Vec::with_capacity(tongues.len() + smoke.puffs.len());
+    order.extend(smoke.puffs.iter().enumerate().map(|(i, p)| (p.position.as_vec3().distance(eye), i, true)));
+    order.extend(tongues.iter().enumerate().map(|(i, t)| (((t.from + t.to) / 2.0).as_vec3().distance(eye), i, false)));
+    order.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (_, i, is_smoke) in order {
+        if is_smoke {
+            smoke_sheet(&mut mesh, &smoke.puffs[i], smoke.stays(i), bright[i], eye, look);
+        } else {
+            flame_sheets(&mut mesh, &tongues[i], i as u32, eye);
         }
     }
     for s in sparks {
@@ -195,7 +250,7 @@ pub fn fire_mesh(tongues: &[Tongue], puffs: &[Puff], sparks: &[Spark], eye: Vec3
         let size = (s.size as f32 * 0.8).max(eye.distance(at) * 0.0009);
         let along = long * 0.5 + long.normalize_or(Vec3::Y) * size;
         let side = along.cross(toward).normalize_or(Vec3::X) * size;
-        sheet([at - side - along, at + side - along, at + side + along, at - side + along], [2.0, 1.15 + 0.25 * (s.left as f32).min(1.0), 0.0], [size, along.length()]);
+        sheet(&mut mesh, [at - side - along, at + side - along, at + side + along, at - side + along], [2.0, 1.15 + 0.25 * (s.left as f32).min(1.0), 0.0], [size, along.length()]);
     }
     if mesh.indices.is_empty() { empty_mesh() } else { mesh }
 }
@@ -239,9 +294,12 @@ mod tests {
     fn fire_meshes_hold_all_parts() {
         let t = Tongue { from: DVec3::X * -0.2, to: DVec3::X * 0.2, tip: DVec3::Y * 0.5, width: 0.1, power: 9000.0 };
         let s = Spark { position: DVec3::Y, velocity: DVec3::Y, size: 0.002, left: 1.0 };
-        let m = fire_mesh(&[t], &[(Vec3::Y, 0.4, 0.5, 0.3)], &[s], Vec3::Z * 3.0);
+        let mut smoke = Smoke::new(1.0, 10);
+        let mix = ab_physics::smoke::Mix { soot: 0.001, tar: 0.01, water: 0.0 };
+        smoke.feed(&[ab_physics::smoke::Source { at: DVec3::Y, width: 0.1, heat: 1000.0, mix }], 1.0);
+        let m = fire_mesh(&[t], &smoke, &[s], Vec3::Y, Vec3::Z * 3.0, Vec3::NEG_Z);
         assert_eq!(m.vertices.len(), 4 * (3 + 1 + 1));
         assert!(m.vertices.iter().all(|v| v.position.iter().all(|p| p.is_finite())));
-        assert!(!fire_mesh(&[], &[], &[], Vec3::Z).vertices.is_empty());
+        assert!(!fire_mesh(&[], &Smoke::default(), &[], Vec3::Y, Vec3::Z, Vec3::NEG_Z).vertices.is_empty());
     }
 }

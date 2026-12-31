@@ -73,6 +73,7 @@ Built across `ab_animation` and `ab_render`, digital humans in `abGameEngine` ar
 - **Coupled `RigidWorld`** — Boxes, spheres, capsules, and convex hulls with real material densities that stack, slide, roll, collide, and deform metal frames on impact.
 - **`Wood` & `Timber`** — Oak, birch, spruce, pine, balsa, and apple with their strength along and across the grain. Pieces are modeled in layers that soak, dry, swell, weaken, sink, char, and glow; beams bend and snap.
 - **`Fire`** — Flames, embers, and sparks on wood: pieces heat each other, a lone log goes out while a stack burns on, wind feeds embers and leans flames, and water puts them out.
+- **`Smoke`** — Soot, tar, and steam followed by weight: damp or smouldering wood smokes white and thick, good flames hardly at all. Plumes take in air, cool, bend in wind, level off in layered air, dim the sun on the ground, and cut how far you see.
 
 > **Try it:** `cargo run -p ab_cli -- run --game metal_lab --release` or `--game wood_lab --release`
 
@@ -144,7 +145,7 @@ Explore all **12 playable sandboxes** included in the workspace:
 | **`wind_lab`** | Side-by-side drag fall, flags & metal sign, street canyon airflow, storm-driven boat | `1`–`4` scene · `Space` act · Arrows wind · `Q` gusts · `R` restart | `cargo run -p ab_cli -- run --game wind_lab --release` |
 | **`gravity_lab`** | One throw in 5 worlds, newton scale, small planet with moons, N-body attraction | `1`–`4` scene · `Space` act · `W` switch world · `R` restart | `cargo run -p ab_cli -- run --game gravity_lab --release` |
 | **`plant_lab`** | Rolling-ball meadow, seedling-to-tree growth, 4-season wood, limb-breaking storm, blooming orchard | `1`–`5` scene · `Up`/`Down` wind · `W`/`S` time · `Space` act · `Q` mow/drought | `cargo run -p ab_cli -- run --game plant_lab --release` |
-| **`wood_lab`** | Five woods loaded until they break, soaking & sinking pond, campfire, grass fire reaching two trees, snow-laden limbs | `1`–`5` scene · `Space` act · `Q` wet/rain · `Up`/`Down` wind · `W`/`S` time · `R` restart | `cargo run -p ab_cli -- run --game wood_lab --release` |
+| **`wood_lab`** | Five woods loaded until they break, soaking & sinking pond, campfire, grass fire reaching two trees, snow-laden limbs | `1`–`5` scene · `Space` act · `Q` wet/rain · `E` green sticks · `Up`/`Down` wind · `W`/`S` time · `R` restart | `cargo run -p ab_cli -- run --game wood_lab --release` |
 | **`particle_lab`** | 3-level sandbox: Ballistic emitters, XPBD cloth/soft-body/granular, SPH fluid | `1`–`3` or `Tab` level · `Space` burst/splash | `cargo run -p ab_cli -- run --game particle_lab --release` |
 | **`hello_3d`** | Cross-platform 3D starter scene (orbit camera, scene hierarchy, lit meshes) | Drag orbit · Scroll zoom · `WASD` nudge · `Space` spin | `cargo run -p ab_cli -- run --game hello_3d` |
 
@@ -210,7 +211,7 @@ flowchart TB
 | `crates/ab_assets` | Unified `AssetSource`, PNG/JPEG decoding, and glTF 2.0 (`.glb`) loader with tangents, skinning weights, skeletons, animations, and morph targets |
 | `crates/ab_animation` | 64-bone GPU skinning palette, SLERP clip blending, Two-Bone IK, look-at, FACS rig, 52-joint `Humanoid`, `WalkCycle`, `BodyComposition`, 104-unit `Musculature`, 17-body `Ragdoll`, and facial proportion tools |
 | `crates/ab_particles` | Multi-level 3D particles: `BallisticSystem`, `PbdSystem` (3D spatial hash granular + XPBD cloth/ropes/soft-bodies), and `SphFluidSystem` |
-| `crates/ab_physics` | `RigidWorld`, `MetalFrame`, alloy `material` library, `Wood`/`Timber`, `Fire`, APIC `Water`, `Sea`, `Sky`, `Wind`, `AirFlow`, `Region`, `sun`, `Lightning`, `Wing`, and unified `PhysicsWorld` |
+| `crates/ab_physics` | `RigidWorld`, `MetalFrame`, alloy `material` library, `Wood`/`Timber`, `Fire`, `Smoke`, APIC `Water`, `Sea`, `Sky`, `Wind`, `AirFlow`, `Region`, `sun`, `Lightning`, `Wing`, and unified `PhysicsWorld` |
 | `crates/ab_plants` | `leaf` photosynthesis, `life` sugar economy, `Tree` growth, `Sway` limb mechanics, `Meadow` grass beams, `season` phenology, and `wildfire` |
 | `crates/ab_render` | `wgpu` 3D renderer: instanced lit pipeline, Human PBR (GGX, SSS LUT, pore normals, wet cornea, Marschner strand hair, 4× MSAA), and volumetric `sky` + clouds |
 | `crates/ab_platform` | Cross-platform window/app lifecycle and fixed-timestep game loop |
@@ -298,6 +299,7 @@ Every simulation module is built against published literature and verified with 
 - **Human Anatomy, Muscles & Proportions** (`humanoid.rs`, `composition.rs`, `muscle.rs`, `ragdoll.rs`, `proportions.rs`) — Measurements cite published studies at the top of each file. Muscle parameters and attachment paths in `crates/ab_animation/src/muscle_data.rs` are adapted from two [OpenSim](https://github.com/opensim-org/opensim-models) models, *Gait2392* (Delp, Loan, Hoy, Zajac, Topp, Rosen, Thelen, Anderson, Seth) and *Arm26* (Reinbolt, Seth, Habib, Hamner, after Holzbaur, Murray & Delp), licensed under [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/). *Retain this attribution when shipping games using these muscle definitions.*
 - **Metallurgy** (`material.rs`) — Measured Johnson-Cook strength and fracture data for mild steel, 4340 alloy steel, 2024 aluminum, copper, and gray cast iron.
 - **Wood & Fire** (`wood.rs`, `fire.rs`, `wildfire.rs`) — Strength, shrinkage, air-dry moisture, and conductivity from the *Wood Handbook* (US Forest Service); charring and ignition from Bartlett, Hadden & Bisby (2019) and Eurocode 5; flame height after Heskestad (1983) and lean after Putnam (1965); grass fire after Cheney, Gould & Catchpole (1998). Tested against standard beam loads and deflections, Mikkola's charring rates, and board drying times.
+- **Smoke** (`smoke.rs`) — Light lost to soot after Mulholland & Croarkin (2000), to tar after Ou & Seader (1978), and what tar absorbs after Radney et al. (2017); soot from NIST TN 2314; smoke of whole fires from Andreae (2019); rise after Briggs (1969, 1984); sight after Jin. Tested against Briggs' rise and levelling height, Heskestad's plume warmth, and Andreae's smoke for each kg of wood.
 - **Hydrodynamics & Sea** — Water at 20 °C (`998.2 kg/m³`) and Pierson & Moskowitz (1964) wave spectrum; APIC solver after Jiang et al. (2015) with solid coupling after Batty, Bertails & Bridson (2007). Tests validate against Martin & Moyce (1952) dam-break measurements (within 13%), hydrostatic pressure, and theoretical sloshing periods.
 - **Atmosphere & Clouds** — Kessler (1969) microphysics (DCMIP 2016 formulation), Bolton (1980) saturation, Lawrence (2005) cloud base, and Bruneton & Neyret (2008) atmospheric scattering. Tests compare against Bryan & Fritsch (2002) dry/moist rising bubbles and BOMEX cumulus cloud cover/base/top (Siebesma et al. 2003).
 - **Weather & Live Forecasts** — Phillips (1954) two-layer baroclinic model, Dudhia (1989) snow, Price & Rind (1992, 1993) and Michalon et al. (1999) lightning flash rates, Kunkel (1984) fog visibility, and ASK 21 glider sizing. Optional live forecasts use [Open-Meteo.com](https://open-meteo.com) (CC BY 4.0; free tier is non-commercial).
@@ -315,6 +317,7 @@ Every simulation module is built against published literature and verified with 
 - **Wind** — Moving bodies do not disturb `AirFlow`; slanted-plate pressure, tumbling-sheet torque, and polyhedral sphere drag are estimates.
 - **Gravity & Locomotion** — Walking gait does not yet adapt to non-Earth gravities.
 - **Wood & Fire** — Boards do not cup, split, or rot; fires cast no shadows; dry pine ignites faster than in most tests; apple wood, green balsa, soaking speeds, flame feedback, draft between logs, sparks, and how leaves take up heat are estimates.
+- **Smoke** — Puffs do not push each other, so rooms do not fill layer by layer; tar does not age; ground shadows of smoke are left out while simulated clouds are shown; soot brightness, blueness of tar, droplet size, and smoke of glowing char are estimates.
 - **Plants** — Trees do not uproot; Rubisco rates (Kattge et al. 2009), nitrogen respiration (Sitch et al. 2003), and apple blossom frost thresholds are not yet cross-checked against source tables; spring sugar drawdown in modeled forests exceeds measurements in mature trees; species shoot angles/lengths, leaf drag, knot weakening, and grass stiffness are estimates.
 
 </details>

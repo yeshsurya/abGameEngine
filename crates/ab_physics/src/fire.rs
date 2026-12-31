@@ -16,8 +16,9 @@
 use ab_math::{DQuat, DVec3};
 
 use crate::rigid::RigidBody;
+use crate::smoke::{Mix, Source};
 use crate::wind::Wind;
-use crate::wood::{Around, Timber};
+use crate::wood::{Around, Timber, CHAR_HEAT};
 
 /// Gas below which flames cannot live, kg per m^2 and second.
 pub const LEAST_GAS: f64 = 0.0025;
@@ -59,8 +60,8 @@ pub struct Flame {
     pub gas: f64,
     /// Heat of the flames, W.
     pub power: f64,
-    /// Gas that leaves unburned, and steam, kg/s: smoke.
-    pub smoke: f64,
+    /// Smoke, kg/s.
+    pub smoke: Mix,
 }
 
 impl Flame {
@@ -85,7 +86,10 @@ impl Flame {
         let burns = self.gas > needs && (self.on || lit || timber.skin() > 873.0);
         self.on = burns;
         self.power = if burns { timber.fumes.gas * GAS_HEAT } else { 0.0 };
-        self.smoke = timber.fumes.steam * 0.5 + if burns { 0.03 * timber.fumes.gas } else { timber.fumes.gas };
+        // Gas of a piece that lies in the flames of another mostly burns there, unless steam smothers it.
+        let smothers = (1.5 - 0.5 * timber.fumes.steam / timber.fumes.gas.max(1e-12)).clamp(0.0, 1.0);
+        let share = if burns { 1.0 } else if lit { 0.95 * smothers } else { 0.0 };
+        self.smoke = Mix::of_wood(timber.fumes.gas, timber.fumes.steam + timber.fumes.rain, timber.fumes.glow / CHAR_HEAT, timber.skin(), share);
     }
 }
 
@@ -257,6 +261,23 @@ impl Fire {
             heat += (SHINES * t.power / (4.0 * std::f64::consts::PI * far * far)).min(25_000.0) * (1.0 - inside) * 0.5;
         }
         ((heat.min(60_000.0) * 0.5 + bathed).min(45_000.0), lit)
+    }
+
+    /// Where smoke leaves the fire, for [`crate::Smoke::feed`].
+    pub fn sources(&self, wind: Option<&Wind>) -> Vec<Source> {
+        let tongues = self.tongues(wind);
+        let mut flames = tongues.iter();
+        self.pieces
+            .iter()
+            .filter_map(|p| {
+                let tip = if p.flame.on { flames.next().map(|t| t.tip) } else { None };
+                let (fumes, mix) = (&p.timber.fumes, p.flame.smoke);
+                // Gas and steam leave about as hot as the wood that they come from.
+                let warm = 1500.0 * (fumes.gas + fumes.steam + fumes.rain) * (p.timber.skin().min(700.0) - self.around.temperature).max(0.0);
+                let heat = (1.0 - SHINES) * p.flame.power + 0.4 * fumes.glow + warm;
+                (mix.dry() + mix.water > 1e-9).then(|| Source { at: tip.unwrap_or(p.position + DVec3::Y * p.thick()), width: p.timber.size[2] * 0.6, heat, mix })
+            })
+            .collect()
     }
 
     /// Heat of the fire on a surface at any place, W/m^2.
@@ -498,6 +519,37 @@ mod tests {
         let (calm, windy) = (glow(0.0), glow(3.0));
         println!("coals: calm {calm:.0?} windy {windy:.0?}, flames {:.0}", coals.power());
         assert!(windy.0 > 1.3 * calm.0);
+    }
+
+    #[test]
+    fn smoke_is_heavy_at_first_and_thin_over_good_flames() {
+        let run = |moisture: f64, seconds: usize| {
+            let log = Timber::log(SPRUCE, 0.05, 0.5, moisture);
+            let mut f = Fire::default();
+            for (z, y) in [(-0.03, 0.03), (0.03, 0.03), (0.0, 0.08)] {
+                let i = f.add(log.clone(), DVec3::new(0.0, y, z), flat());
+                f.light(i, 45_000.0, 150.0);
+            }
+            let mass = |f: &Fire| f.pieces.iter().map(|p| p.timber.mass()).sum::<f64>();
+            let dry = mass(&f) / (1.0 + moisture);
+            let (mut smoke, mut quiet, mut good) = (Mix::default(), 0.0_f64, 0.0_f64);
+            for _ in 0..seconds * 2 {
+                f.step(0.5, None);
+                let now: Mix = f.pieces.iter().map(|p| p.flame.smoke).sum();
+                let gas: f64 = f.pieces.iter().map(|p| p.timber.fumes.gas).sum();
+                smoke = smoke + now * 0.5;
+                if gas > 1e-5 {
+                    let each = now.dry() / gas;
+                    if f.pieces.iter().all(|p| !p.flame.on) { quiet = quiet.max(each) } else if f.pieces.iter().all(|p| p.flame.on) { good = good.max(each) }
+                }
+            }
+            println!("moisture {moisture}: {:.1} g of tar and {:.2} g of soot for each kg burned; {:.0} g/kg of gas without flames, {:.0} with", 1000.0 * smoke.tar / (dry - mass(&f)), 1000.0 * smoke.soot / (dry - mass(&f)), 1000.0 * quiet, 1000.0 * good);
+            (1000.0 * smoke.dry() / (dry - mass(&f)), quiet, good)
+        };
+        let (dry, damp) = (run(0.10, 900), run(0.30, 900));
+        // Andreae: 6.8 g/kg from wood fires, give or take 4.4.
+        assert!((2.4..11.2).contains(&dry.0), "{}", dry.0);
+        assert!(damp.0 > dry.0 && dry.1 > 10.0 * dry.2);
     }
 
     #[test]

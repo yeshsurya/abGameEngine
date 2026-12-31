@@ -83,6 +83,7 @@ pub struct Renderer {
     /// Built when first used.
     sky_pipeline: Option<sky::SkyPipeline>,
     sky: Option<sky::SkySettings>,
+    ground_light: Option<pbr_human::GroundLight>,
     pub clear_color: [f64; 4],
     pub sun_direction: Vec3,
     pub sun_color: Vec3,
@@ -370,6 +371,7 @@ impl Renderer {
             human_pbr,
             sky_pipeline: None,
             sky: None,
+            ground_light: None,
             clear_color,
             sun_direction: Vec3::new(-0.45, -0.8, -0.4).normalize(),
             sun_color: Vec3::new(1.0, 0.96, 0.88),
@@ -489,6 +491,11 @@ impl Renderer {
     /// Draws this sky behind the scene from now on, or the plain clear color again.
     pub fn set_sky(&mut self, sky: Option<sky::SkySettings>) {
         self.sky = sky;
+    }
+
+    /// Dims the sun over a part of the ground, as smoke does. Simulated clouds, if there are any, are used instead.
+    pub fn set_ground_light(&mut self, light: Option<pbr_human::GroundLight>) {
+        self.ground_light = light;
     }
 
     /// Sets the clouds of the sky as two states to blend between, or removes them.
@@ -658,14 +665,16 @@ impl Renderer {
             );
         }
 
+        // Negative sizes: the map does not repeat.
+        let smoke = self.ground_light.take().map(|g| ([g.count; 2], g.light, [g.corner[0], g.corner[1], -1.0 / g.size, -1.0 / g.size]));
         if let Some(sky) = self.sky {
             let (device, queue, size) = (self.device.clone(), self.queue.clone(), self.size());
             let pipeline = self.sky_pipeline();
             pipeline.prepare(&device, &queue, camera, &sky, size);
-            let shadows = pipeline.shadows(sky.blend.clamp(0.0, 1.0));
+            let shadows = pipeline.shadows(sky.blend.clamp(0.0, 1.0)).or(smoke);
             self.human_pbr.set_cloud_shadow(&device, &queue, shadows);
         } else {
-            self.human_pbr.set_cloud_shadow(&self.device, &self.queue, None);
+            self.human_pbr.set_cloud_shadow(&self.device, &self.queue, smoke);
         }
 
         if !human_draws.is_empty() {

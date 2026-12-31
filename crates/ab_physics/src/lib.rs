@@ -3,6 +3,7 @@
 //! - [`material`]: measured properties of real metals.
 //! - [`wood`]: kinds of wood, and pieces that bend, snap, soak, dry and char.
 //! - [`fire`]: flames, embers and sparks on wood.
+//! - [`smoke`]: soot, tar and steam that rise, bend, mix and dim the light.
 //! - [`rigid`]: boxes, spheres, capsules and convex hulls that collide, stack, slide and roll.
 //! - [`metal`]: bars, tubes, frames and sheets that flex, stay bent and break.
 //! - [`water`]: tanks and pools of real water that splash, slosh and push things around.
@@ -29,6 +30,7 @@ pub mod region;
 pub mod rigid;
 pub mod sea;
 pub mod sky;
+pub mod smoke;
 pub mod sun;
 pub mod tunnel;
 pub mod water;
@@ -44,6 +46,7 @@ pub use metal::{MetalFrame, Section};
 pub use region::{Climate, Outlook, Region};
 pub use rigid::{ConvexHull, RigidBody, RigidWorld, Shape};
 pub use sea::Sea;
+pub use smoke::Smoke;
 pub use sky::{AirMap, Sky, SkyReport, SkySetup, Sounding, Surface};
 pub use tunnel::AirFlow;
 pub use water::Water;

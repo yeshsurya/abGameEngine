@@ -9,6 +9,7 @@
 //! - `Up` `Down`: more or less wind
 //! - `W` `S`: time runs faster or slower (2, 3)
 //! - `Space`: hurl a plank down (1), throw in a log (2, 3), light the grass (4), more snow (5)
+//! - `E`    : lay green sticks on the campfire: they steam first, then smoke (3)
 //! - `Q`    : wet or dry beams (1), a cloudburst (3, 4)
 //! - `R`    : start the scene over
 //! - Drag / scroll: look around and zoom
@@ -24,7 +25,9 @@ use ab_engine::plant::Broken;
 use ab_engine::plants::{bark_mesh, leaf_mesh, GrassLook, Lawn, TreeLook, TreeMeshes};
 use ab_engine::prelude::*;
 use ab_engine::render::pbr_human::{HumanDrawCall, HumanLightRig, HumanMaterial, HumanMeshData, SkinnedVertex};
-use ab_engine::timber::{empty_mesh, Puff};
+use ab_engine::physics::smoke::Source;
+use ab_engine::physics::Smoke;
+use ab_engine::timber::{empty_mesh, smoke_shadow};
 use std::collections::HashMap;
 
 const SCENES: usize = 5;
@@ -44,6 +47,8 @@ const STONE: [f32; 3] = [0.26, 0.25, 0.235];
 /// Meshes that wood can use at a time.
 const MOST_PIECES: usize = 40;
 const MOST_PUFFS: usize = if FINE { 220 } else { 90 };
+/// Spots along each side of the map of shadows of smoke.
+const SHADOW: usize = if FINE { 48 } else { 32 };
 
 /// A beam on two stones with a weight on it.
 struct Beam {
@@ -82,16 +87,6 @@ struct Fallen {
     start: Mat4,
 }
 
-#[derive(Clone, Copy)]
-struct Smoke {
-    at: Vec3,
-    v: Vec3,
-    age: f32,
-    thick: f32,
-    size: f32,
-    seed: f32,
-}
-
 pub struct WoodLabGame {
     scene: usize,
     world: PhysicsWorld,
@@ -106,8 +101,7 @@ pub struct WoodLabGame {
     sward: Sward,
     trees: Vec<Standing>,
     fallen: Vec<Fallen>,
-    smoke: Vec<Smoke>,
-    smoke_due: f32,
+    smoke: Smoke,
     snow: f32,
     raining: bool,
     wind: f64,
@@ -131,6 +125,7 @@ pub struct WoodLabGame {
     skip: u32,
     fixed_look: Option<[f32; 3]>,
     fixed_wind: Option<f64>,
+    green_first: bool,
     yaw: f32,
     pitch: f32,
     distance: f32,
@@ -153,8 +148,7 @@ impl Default for WoodLabGame {
             sward: Sward::default(),
             trees: Vec::new(),
             fallen: Vec::new(),
-            smoke: Vec::new(),
-            smoke_due: 0.0,
+            smoke: Smoke::default(),
             snow: 0.0,
             raining: false,
             wind: 1.0,
@@ -177,6 +171,7 @@ impl Default for WoodLabGame {
             skip: 0,
             fixed_look: None,
             fixed_wind: None,
+            green_first: false,
             yaw: 0.0,
             pitch: 0.2,
             distance: 6.0,
@@ -196,6 +191,12 @@ impl WoodLabGame {
         self.skip = skip;
         self.fixed_look = look;
         self.fixed_wind = wind.map(f64::from);
+        self
+    }
+
+    /// Lays green sticks on the campfire once the skipped time is over.
+    pub fn with_green_sticks(mut self) -> Self {
+        self.green_first = true;
         self
     }
 
@@ -238,7 +239,7 @@ impl WoodLabGame {
         self.stones.clear();
         self.trees.clear();
         self.fallen.clear();
-        self.smoke.clear();
+        self.smoke = Smoke::new(if FINE { 9.0 } else { 4.5 }, MOST_PUFFS);
         self.fire = Fire::default();
         self.grass = None;
         (self.load, self.days, self.snow, self.dropped, self.seed, self.ash_drawn) = (0.0, 0.0, 0.0, 0, 5, -1.0);
@@ -318,12 +319,19 @@ impl WoodLabGame {
                     self.fire.light(i, 45_000.0, 45.0);
                 }
                 self.fire.around = Around { temperature: 283.0, humidity: 0.6, ..Default::default() };
+                // A clear, calm evening: the air is layered.
+                (self.smoke.temperature, self.smoke.humidity, self.smoke.layering) = (283.0, 0.6, 0.02);
                 (self.yaw, self.pitch, self.distance, self.focus) = (0.55, 0.17, 2.6, Vec3::new(0.0, 0.34, 0.0));
                 for _ in 0..skip * 10 {
                     self.simulate(0.05);
                 }
+                if std::mem::take(&mut self.green_first) {
+                    self.lay_green();
+                    (0..160).for_each(|_| self.simulate(0.05));
+                }
             }
             WILD => {
+                (self.smoke.temperature, self.smoke.humidity) = (303.0, 0.25);
                 self.sward = Sward { green: 14.0, straw: 330.0, ..Default::default() };
                 for (species, years, at, dead) in [(Species::SPRUCE, 15, Vec3::new(1.5, 0.0, -2.0), true), (Species::OAK, 17, Vec3::new(11.0, 0.0, -7.0), false)] {
                     self.stand(species, years, at);
@@ -424,6 +432,21 @@ impl WoodLabGame {
         }
     }
 
+    /// Lays fresh sticks on the campfire.
+    fn lay_green(&mut self) {
+        if self.scene != CAMP {
+            return;
+        }
+        for i in 0..6 {
+            if self.pieces.len() >= MOST_PIECES - 1 {
+                return;
+            }
+            let (r, u) = (f64::from(self.random()), f64::from(self.random()));
+            let t = Timber::log(SPRUCE, 0.014 + 0.008 * u, 0.42, 1.1);
+            self.add_piece(t, DVec3::new(0.05 * (u - 0.5), 0.42 + 0.03 * f64::from(i), 0.07 * (f64::from(i) - 2.5)), lying(0.6 * (r - 0.5)), true);
+        }
+    }
+
     fn handle_input(&mut self, ctx: &AppContext, dt: f32) {
         let input = &ctx.input;
         let keys = [KeyCode::Key1, KeyCode::Key2, KeyCode::Key3, KeyCode::Key4, KeyCode::Key5];
@@ -436,6 +459,9 @@ impl WoodLabGame {
         }
         if input.is_key_just_pressed(KeyCode::Space) {
             self.act();
+        }
+        if input.is_key_just_pressed(KeyCode::E) {
+            self.lay_green();
         }
         if input.is_key_just_pressed(KeyCode::Q) {
             if self.scene == LOAD {
@@ -481,7 +507,7 @@ impl WoodLabGame {
         self.world.step(dt);
         self.snap_planks();
         self.move_trees(dt as f32);
-        self.drift(dt as f32);
+        self.smoke.step(dt, self.world.wind.as_ref(), &[]);
     }
 
     /// Hangs more and more weight on the beams, 40 kg each second.
@@ -557,8 +583,9 @@ impl WoodLabGame {
             }
         }
         self.fire.take_landed();
-        let puffs: Vec<(Vec3, f32)> = self.fire.pieces.iter().filter(|p| p.flame.smoke > 1e-6).map(|p| (p.position.as_vec3(), p.flame.smoke as f32)).collect();
-        self.give_smoke(&puffs, 0.16, dt as f32, 2.5e-4);
+        let from = self.fire.sources(wind.as_ref());
+        // Smoke is watched in real time; what the fire gives off in a second does not depend on the pace.
+        self.smoke.feed(&from, dt);
     }
 
     fn burn_wild(&mut self, dt: f64) {
@@ -568,7 +595,7 @@ impl WoodLabGame {
         grass.step(dt as f32, &|p| wind.at_point(p), rain);
         let ground = grass_cell() * grass_cell();
         let flames: Vec<(Vec3, f32, f32)> = grass.flames().map(|(p, long, heat)| (p, long, heat * ground)).collect();
-        let mut puffs: Vec<(Vec3, f32)> = flames.iter().map(|f| (f.0 + Vec3::Y * f.1, f.2 * 4.0e-9)).collect();
+        let mut from: Vec<Source> = grass.sources().collect();
         for t in &mut self.trees {
             let Some(fire) = &mut t.fire else { continue };
             fire.around.rain = f64::from(rain) / 3600.0;
@@ -576,40 +603,9 @@ impl WoodLabGame {
             if !near.is_empty() || fire.power() > 0.0 {
                 fire.step(dt as f32, &mut t.sway, wind.at_point(t.at + Vec3::Y * 4.0), &near);
             }
-            puffs.extend(fire.flames().map(|(p, q, _)| (p + t.at + Vec3::Y, q * 3.0e-9)));
+            from.extend(fire.sources().map(|s| Source { at: s.at + t.at.as_dvec3(), ..s }));
         }
-        self.give_smoke(&puffs, 0.9, dt as f32, 1.2e-3);
-    }
-
-    /// Makes puffs where smoke comes from; one stands for `each` kg.
-    fn give_smoke(&mut self, from: &[(Vec3, f32)], size: f32, dt: f32, each: f32) {
-        let total: f32 = from.iter().map(|f| f.1).sum();
-        self.smoke_due = (self.smoke_due + (total / each).min(14.0) * dt).min(4.0);
-        while self.smoke_due >= 1.0 && total > 0.0 {
-            self.smoke_due -= 1.0;
-            let mut pick = self.random() * total;
-            let at = from.iter().find(|f| { pick -= f.1; pick <= 0.0 }).map_or(from[0].0, |f| f.0);
-            let (a, b, c, seed) = (self.random() - 0.5, self.random(), self.random() - 0.5, self.random());
-            if self.smoke.len() >= MOST_PUFFS {
-                self.smoke.swap_remove(0);
-            }
-            let thick = (0.10 + 0.25 * (total / each / 10.0)).min(0.34);
-            self.smoke.push(Smoke { at: at + Vec3::new(a, b * 0.5 + 0.3, c) * size, v: Vec3::Y * 1.2, age: 0.0, thick, size: size * (0.7 + 0.5 * b), seed });
-        }
-    }
-
-    fn drift(&mut self, dt: f32) {
-        let Some(wind) = &self.world.wind else { return };
-        let power = (self.fire.power() + self.trees.iter().filter_map(|t| t.fire.as_ref()).map(|f| f64::from(f.power())).sum::<f64>()).max(5000.0) as f32 / 1000.0;
-        let rise = 0.9 * power.powf(0.2);
-        for s in &mut self.smoke {
-            s.age += dt;
-            let air = wind.at_point(s.at) + Vec3::Y * rise * (-s.age / 5.0).exp();
-            s.v += (air - s.v) * (dt * 2.0).min(1.0);
-            s.at += s.v * dt;
-            s.size += dt * (0.22 + 0.10 * s.v.length());
-        }
-        self.smoke.retain(|s| s.age < 9.0);
+        self.smoke.feed(&from, dt);
     }
 
     fn move_trees(&mut self, dt: f32) {
@@ -652,20 +648,26 @@ impl WoodLabGame {
                 format!("day {:.0} | {}", self.days, self.pieces.iter().step_by(2).take(5).map(one).collect::<Vec<_>>().join(", "))
             }
             CAMP => format!(
-                "flames {:.1} kW, embers {:.1} kW, {} sparks | wind {:.1} m/s{} | hottest {:.0} C, {} pieces",
+                "flames {:.1} kW, embers {:.1} kW, {} sparks | smoke {:.0} mg/s of tar, {:.0} of soot, {:.0} of water, {} puffs | wind {:.1} m/s{} | hottest {:.0} C, {} pieces",
                 self.fire.power() / 1000.0,
                 self.fire.embers() / 1000.0,
                 self.fire.sparks.len(),
+                1e6 * self.fire.pieces.iter().map(|p| p.flame.smoke.tar).sum::<f64>(),
+                1e6 * self.fire.pieces.iter().map(|p| p.flame.smoke.soot).sum::<f64>(),
+                1e6 * self.fire.pieces.iter().map(|p| p.flame.smoke.water).sum::<f64>(),
+                self.smoke.puffs.len(),
                 self.wind,
                 if self.raining { ", rain" } else { "" },
                 self.fire.pieces.iter().map(|p| p.timber.skin()).fold(0.0, f64::max) - 273.0,
                 self.pieces.iter().filter(|p| !p.timber.is_gone()).count()
             ),
             WILD => format!(
-                "burnt {:.0} m2 of grass | {} | {} limbs down | wind {:.1} m/s",
+                "burnt {:.0} m2 of grass | {} | {} limbs down | {} puffs, light through the smoke at least {:.0} % | wind {:.1} m/s",
                 self.grass.as_ref().map_or(0.0, GrassFire::burnt),
                 self.trees.iter().map(|t| format!("{} lost {:.0} % of its leaves", t.tree.species.timber().name, 100.0 * t.fire.as_ref().map_or(0.0, TreeFire::burnt))).collect::<Vec<_>>().join(", "),
                 self.fallen.len(),
+                self.smoke.puffs.len(),
+                100.0 * self.smoke.puffs.iter().map(|p| (-p.depth()).exp()).fold(1.0, f64::min),
                 self.wind
             ),
             _ => format!(
@@ -748,7 +750,7 @@ impl Game for WoodLabGame {
         self.pond = ctx.register_human_mesh(&pond);
         self.ground = ctx.register_human_mesh(&plane(700.0));
         self.build();
-        ab_engine::log::info!("WoodLab ready | 1-5/Tab: scene | Space: act | Q: wet or rain | Up/Down: wind | W/S: time | R: restart");
+        ab_engine::log::info!("WoodLab ready | 1-5/Tab: scene | Space: act | E: green sticks | Q: wet or rain | Up/Down: wind | W/S: time | R: restart");
     }
 
     fn update(&mut self, ctx: &mut AppContext, dt: f32) {
@@ -810,6 +812,10 @@ impl Game for WoodLabGame {
         };
         let extent = [2.3, 1.8, 1.9, 13.0, 15.0][self.scene];
         ctx.set_human_light_rig(HumanLightRig { shadow_focus: self.focus, shadow_extent: extent, fire: light, ..air.light_rig(far_ground) });
+
+        if !dusk && !self.smoke.puffs.is_empty() {
+            ctx.set_ground_light(Some(smoke_shadow(&self.smoke, sun, self.focus, 80.0, SHADOW)));
+        }
 
         let mut draws = Vec::new();
         let draw = |mesh_id: usize, model: Mat4, material: HumanMaterial| HumanDrawCall { mesh_id, model, material, bone_matrices: Vec::new() };
@@ -944,11 +950,9 @@ impl Game for WoodLabGame {
             ctx.replace_human_mesh(self.rain, m);
             draws.push(draw(self.rain, Mat4::IDENTITY, HumanMaterial::debug_solid()));
         }
-        if !tongues.is_empty() || !self.smoke.is_empty() || !self.fire.sparks.is_empty() {
-            let puffs: Vec<Puff> = self.smoke.iter().map(|s| (s.at, s.size, s.thick * (s.age * 2.0).min(1.0) * (1.0 - s.age / 9.0).powf(1.3), s.seed)).collect();
-            ctx.replace_human_mesh(self.flames, fire_mesh(&tongues, &puffs, &self.fire.sparks, eye));
-            let grey = if self.scene == WILD { [0.42, 0.39, 0.36] } else { [0.62, 0.62, 0.64] };
-            draws.push(draw(self.flames, Mat4::IDENTITY, HumanMaterial::fire(grey, self.time)));
+        if !tongues.is_empty() || !self.smoke.puffs.is_empty() || !self.fire.sparks.is_empty() {
+            ctx.replace_human_mesh(self.flames, fire_mesh(&tongues, &self.smoke, &self.fire.sparks, sun, eye, (ctx.camera.target - eye).normalize_or(Vec3::NEG_Z)));
+            draws.push(draw(self.flames, Mat4::IDENTITY, HumanMaterial::fire(self.time)));
         }
         for d in draws {
             ctx.submit_human_draw(d);
@@ -1034,6 +1038,44 @@ mod tests {
         (0..6000).for_each(|_| g.simulate(0.05));
         println!("{on:.0} then {}", g.describe());
         assert!(g.fire.power() < 0.2 * on);
+    }
+
+    #[test]
+    fn green_sticks_make_the_fire_smoke_more() {
+        let mut g = game(CAMP, 600, 1.0);
+        let tar = |g: &mut WoodLabGame| {
+            (0..600)
+                .map(|_| {
+                    g.simulate(0.05);
+                    g.fire.pieces.iter().map(|p| p.flame.smoke.tar).sum::<f64>() * 0.05
+                })
+                .sum::<f64>()
+        };
+        let before = tar(&mut g);
+        g.lay_green();
+        let after = tar(&mut g);
+        println!("tar in half a minute: {:.2} g, with green sticks {:.2} g", before * 1000.0, after * 1000.0);
+        assert!(after > 1.3 * before);
+    }
+
+    #[test]
+    fn smoke_costs_little() {
+        let mut g = game(WILD, 40, 4.0);
+        let start = std::time::Instant::now();
+        for _ in 0..20 {
+            g.smoke.step(1.0 / 60.0, g.world.wind.as_ref(), &[]);
+        }
+        let moves = start.elapsed().as_secs_f64() / 20.0;
+        let start = std::time::Instant::now();
+        for _ in 0..20 {
+            std::hint::black_box(smoke_shadow(&g.smoke, Vec3::new(-0.55, 0.45, 0.6), Vec3::ZERO, 80.0, SHADOW));
+        }
+        let shades = start.elapsed().as_secs_f64() / 20.0;
+        let start = std::time::Instant::now();
+        for _ in 0..20 {
+            std::hint::black_box(fire_mesh(&[], &g.smoke, &[], Vec3::Y, Vec3::Z * 20.0, Vec3::NEG_Z));
+        }
+        println!("{} puffs: move {:.2} ms, shade the ground {:.2} ms, draw {:.2} ms", g.smoke.puffs.len(), moves * 1e3, shades * 1e3, start.elapsed().as_secs_f64() / 20.0 * 1e3);
     }
 
     #[test]

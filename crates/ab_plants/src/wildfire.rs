@@ -17,6 +17,7 @@
 
 use ab_math::{DVec3, Vec3};
 use ab_physics::fire::{plume_warmth, Flame};
+use ab_physics::smoke::{Mix, Source};
 use ab_physics::wood::{settled_moisture, Around, Timber};
 
 use crate::life::Habit;
@@ -196,6 +197,15 @@ impl GrassFire {
         })
     }
 
+    /// Where smoke rises now.
+    pub fn sources(&self) -> impl Iterator<Item = Source> + '_ {
+        let ground = f64::from(self.cell * self.cell);
+        self.flames().map(move |(at, long, heat)| {
+            let heat = f64::from(heat) * ground;
+            Source { at: (at + Vec3::Y * long * 0.8).as_dvec3(), width: f64::from(self.cell), heat: 0.7 * heat, mix: Mix::of_leaves(heat / HEAT, f64::from(self.moisture)) }
+        })
+    }
+
     pub fn is_out(&self) -> bool {
         self.flames().next().is_none()
     }
@@ -210,8 +220,9 @@ struct LimbFire {
     /// Heat that they have taken up, J for each kg.
     warmed: f64,
     burning: bool,
-    /// Heat of burning leaves, W.
+    /// Heat of burning leaves, W, and their smoke, kg/s.
     power: f64,
+    smoke: Mix,
     wood: Timber,
     flame: Flame,
     /// Middle of the limb.
@@ -252,7 +263,7 @@ impl TreeFire {
             .map(|b| {
                 let (_, at, thick) = sway.limb_place(b);
                 let wood = Timber::log(wood, f64::from(thick).max(0.006), 1.0, damp);
-                LimbFire { leaves: leaves[b], left: leaves[b], warmed: 0.0, burning: false, power: 0.0, wood, flame: Flame::default(), at, gone: false }
+                LimbFire { leaves: leaves[b], left: leaves[b], warmed: 0.0, burning: false, power: 0.0, smoke: Mix::default(), wood, flame: Flame::default(), at, gone: false }
             })
             .collect();
         Self { limbs, moisture: f64::from(moisture), area: 2000.0 / f64::from(habit.leaf_mass), around: Around::default() }
@@ -272,6 +283,15 @@ impl TreeFire {
     /// Burning limbs: middle of each, heat, W, and temperature of the wood, K.
     pub fn flames(&self) -> impl Iterator<Item = (Vec3, f32, f32)> + '_ {
         self.limbs.iter().filter(|l| !l.gone && l.power + l.flame.power > 100.0).map(|l| (l.at, (l.power + l.flame.power) as f32, l.wood.skin() as f32))
+    }
+
+    /// Where smoke rises now; the tree is taken at its own place.
+    pub fn sources(&self) -> impl Iterator<Item = Source> + '_ {
+        self.limbs.iter().filter(|l| !l.gone).filter_map(|l| {
+            let mix = l.smoke + l.flame.smoke;
+            let heat = 0.7 * (l.power + l.flame.power) + 2000.0 * 100.0 * mix.water;
+            (mix.dry() + mix.water > 1e-7).then(|| Source { at: l.at.as_dvec3() + DVec3::Y * if l.power > 0.0 { 1.0 } else { 0.2 }, width: 0.8, heat, mix })
+        })
     }
 
     /// How much of the bark of a limb has turned to char, 0..1.
@@ -340,6 +360,10 @@ impl TreeFire {
                 l.burning = l.warmed > needs && (shine > 2000.0 || warmth > 250.0);
             }
             l.power = 0.0;
+            // Leaves that heat up give off steam, and scorched ones some tar.
+            let boils = if l.left > 0.0 && !l.burning && l.warmed > 200_000.0 { (gets * self.area * 0.33 * l.left / 2.6e6).max(0.0) } else { 0.0 };
+            let dries = boils.min(self.moisture * l.left / 5.0);
+            l.smoke = Mix { soot: 0.0, tar: 0.01 * dries, water: dries };
             if l.burning {
                 // Gone within half a minute, more slowly when damp.
                 let lasts = 9.0 * (1.0 + self.moisture);
@@ -347,6 +371,7 @@ impl TreeFire {
                 l.left -= burned;
                 // Water that boils off takes its part.
                 l.power = burned / dt * (HEAT * 0.85 - 2.6e6 * self.moisture);
+                l.smoke = Mix::of_leaves(burned / dt, self.moisture);
                 l.burning = l.left > 0.0;
             }
             let own = if l.power > 0.0 { 25_000.0 } else { 0.0 };

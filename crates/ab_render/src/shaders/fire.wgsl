@@ -58,6 +58,10 @@ struct FireOutput {
     // Size of the sheet, m.
     @location(2) size: vec2<f32>,
     @location(3) uv: vec2<f32>,
+    // Smoke: color of thick smoke, and light that reaches it.
+    @location(4) smoke: vec4<f32>,
+    // Smoke: shade in red and in blue for that in green.
+    @location(5) tint: vec2<f32>,
 };
 
 @vertex
@@ -69,6 +73,8 @@ fn vs_fire(v: SkinnedVertexInput) -> FireOutput {
     out.kind = v.normal;
     out.size = v.tangent.xy;
     out.uv = v.uv;
+    out.smoke = v.weights;
+    out.tint = v.tangent.zw;
     return out;
 }
 
@@ -91,12 +97,22 @@ fn fs_fire(in: FireOutput) -> @location(0) vec4<f32> {
     }
     if (in.kind.x > 0.5) {
         // Smoke.
-        let p = in.uv * 2.3 + vec2<f32>(seed, seed * 0.7 - time * 0.12);
+        // Large puffs hold more curls than small ones.
+        let p = in.uv * (3.2 + 1.3 * sqrt(in.size.x)) + vec2<f32>(seed, seed * 0.7 - time * 0.10);
         let r = x * x + (y * 2.0 - 1.0) * (y * 2.0 - 1.0);
-        let thick = smoothstep(0.25, 0.85, billows(p) + 0.35 - 0.55 * r) * (1.0 - smoothstep(0.55, 1.0, r)) * in.kind.y;
-        let day = scene.ambient_sky.rgb * 0.75 + scene.key_color.rgb * scene.key_color.w * 0.10 + fire_light(in.world_pos, vec3<f32>(0.0)) * 0.5;
-        let shade = aces_filmic(day * obj.base_color.rgb * max(scene.ambient_sky.w, 0.05));
-        return vec4<f32>(shade * thick, thick);
+        // The sheet is twice as wide as the puff, whose shade falls off as a bell curve. Curls move smoke about but add none.
+        let curls = billows(p + vec2<f32>(billows(p * 0.9 + 4.0), billows(p * 0.9 + 9.0)) * 1.3);
+        let bell = exp(-4.0 * r * 0.9) * (1.0 - smoothstep(0.65, 1.0, r));
+        let depth = in.kind.y * bell * 2.1 * smoothstep(0.30, 0.72, curls);
+        let lost = vec3<f32>(1.0) - exp(-depth * vec3<f32>(in.tint.x, 1.0, in.tint.y));
+        // Smoke throws most sunlight on ahead, so it is bright around the sun.
+        let ahead = dot(normalize(in.world_pos - scene.camera_pos.xyz), normalize(-scene.key_dir.xyz));
+        let phase = 0.55 + 1.9 * pow(max(ahead, 0.0), 6.0);
+        let day = (scene.ambient_sky.rgb + scene.ambient_ground.rgb) * 0.5 * (0.45 + 0.55 * in.smoke.w)
+            + scene.key_color.rgb * scene.key_color.w * phase * 0.50 * in.smoke.w
+            + fire_light(in.world_pos, vec3<f32>(0.0)) * 0.6;
+        let shade = aces_filmic(day * in.smoke.rgb * max(scene.ambient_sky.w, 0.05));
+        return vec4<f32>(shade * lost, lost.g);
     }
     // Flames rise about as fast as things fall: sqrt(g h).
     let rise = sqrt(9.8 * max(in.size.y, 0.03)) * 0.55;

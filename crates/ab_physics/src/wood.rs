@@ -45,7 +45,7 @@ const PYROLYSIS: f64 = 3.0e5;
 pub const CHAR_LEFT: f64 = 0.20;
 const STEFAN_BOLTZMANN: f64 = 5.67e-8;
 /// Heat from burning char, J/kg.
-const CHAR_HEAT: f64 = 3.2e7;
+pub(crate) const CHAR_HEAT: f64 = 3.2e7;
 
 /// Stiffness and strengths, Pa.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -303,6 +303,8 @@ pub struct Fumes {
     /// Gas that can burn, kg/s, and steam, kg/s.
     pub gas: f64,
     pub steam: f64,
+    /// Rain that boils off its surface, kg/s.
+    pub rain: f64,
     /// Heat of glowing char, W.
     pub glow: f64,
 }
@@ -694,7 +696,8 @@ impl Timber {
         // Most stays at the surface; some monoxide burns farther out.
         let from_glow = glow * CHAR_HEAT * 0.75;
         // Water on hot wood boils off and takes the heat with it.
-        let doused = if skin > BOIL { ((skin - BOIL) / 50.0).min(1.0) * (around.rain * 0.4 * BOILING) + around.under_water * 4.0e5 * ((skin - BOIL) / 50.0).min(1.0) } else { 0.0 };
+        let boils = ((skin - BOIL) / 50.0).clamp(0.0, 1.0) * around.rain * 0.4;
+        let doused = if skin > BOIL { boils * BOILING + around.under_water * 4.0e5 * ((skin - BOIL) / 50.0).min(1.0) } else { 0.0 };
 
         let old: Vec<f64> = self.layers.iter().map(|l| l.temperature).collect();
         let (mut low, mut mid, mut up, mut right) = (vec![0.0; n], vec![1.0; n], vec![0.0; n], old.clone());
@@ -749,6 +752,7 @@ impl Timber {
         }
         self.fumes.gas = gas / dt;
         self.fumes.steam = steam / dt;
+        self.fumes.rain = boils * area * self.size[2];
         self.fumes.glow = glow * CHAR_HEAT * area * self.size[2];
     }
 }

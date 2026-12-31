@@ -264,9 +264,9 @@ impl HumanMaterial {
         }
     }
 
-    /// Flames, smoke and sparks; `smoke` is how much light smoke throws back.
-    pub fn fire(smoke: [f32; 3], time: f32) -> Self {
-        Self { shader_mode: ShaderMode::Fire, ao_strength: time % 1000.0, ..Self::standard([smoke[0], smoke[1], smoke[2], 1.0]) }
+    /// Flames, smoke and sparks. Their colors come with the mesh.
+    pub fn fire(time: f32) -> Self {
+        Self { shader_mode: ShaderMode::Fire, ao_strength: time % 1000.0, ..Self::standard([1.0; 4]) }
     }
 
     /// Standard Cook-Torrance GGX PBR material preset (clothing, props, studio floor).
@@ -630,6 +630,18 @@ fn write_cloud_shadow(queue: &wgpu::Queue, texture: &wgpu::Texture, light: &[u8]
         },
         texture.size(),
     );
+}
+
+/// Share of sunlight that reaches the ground on a square map, such as under smoke.
+#[derive(Clone, Debug)]
+pub struct GroundLight {
+    /// Spots along each side.
+    pub count: u32,
+    /// Lowest x and z, and width, m.
+    pub corner: [f32; 2],
+    pub size: f32,
+    /// 0 to 255 for each spot, x first.
+    pub light: Vec<u8>,
 }
 
 impl HumanPbrPipeline {
