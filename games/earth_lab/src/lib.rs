@@ -101,6 +101,7 @@ pub struct EarthLabGame {
     pitch: f32,
     distance: f32,
     focus: Vec3,
+    ear: PhysicsEar,
 }
 
 impl Default for EarthLabGame {
@@ -141,6 +142,7 @@ impl Default for EarthLabGame {
             pitch: 0.4,
             distance: 8.0,
             focus: Vec3::ZERO,
+            ear: PhysicsEar::new(),
         }
     }
 }
@@ -649,6 +651,18 @@ impl Game for EarthLabGame {
     fn update(&mut self, ctx: &mut AppContext, dt: f32) {
         self.handle_input(ctx, dt);
         self.simulate(f64::from(dt));
+        let blast_info = (self.scene == SANDSTORM)
+            .then(|| (self.blast(), self.drift.at(self.soil(), -4.0, 0.0), self.focus));
+        ctx.audio.with_stage(|stage| {
+            self.ear.listen_world(stage, &mut self.world, dt);
+            self.ear.listen_fire(stage, &self.fire);
+            for (idx, castle_grains) in self.castles.iter().enumerate() {
+                self.ear.listen_grains(stage, idx as u32, castle_grains);
+            }
+            if let Some((blast, flux, focus)) = blast_info {
+                self.ear.listen_blast(stage, &blast, flux, focus);
+            }
+        });
         ctx.camera.set_orbit(self.focus, self.distance, self.yaw, self.pitch);
         let desert = matches!(self.scene, DUNES | STORM | SANDSTORM);
         if desert {

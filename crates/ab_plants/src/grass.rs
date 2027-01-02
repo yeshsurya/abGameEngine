@@ -117,6 +117,26 @@ impl Meadow {
         self.cell * self.count as f32
     }
 
+    /// Energy-weighted meadow patch center and blade-swish motion level.
+    pub fn swish_activity(&self, ground_y: f32) -> (Vec3, f32) {
+        let mut center = Vec3::ZERO;
+        let mut sum = 0.0_f32;
+        for (i, p) in self.patches.iter().enumerate() {
+            let e = (p.speed[0] * p.speed[0] + p.speed[1] * p.speed[1]) * (1.0 - 0.5 * p.pressed);
+            if e > 1e-5 {
+                center += self.place(i) * e;
+                sum += e;
+            }
+        }
+        let avg = sum / (self.patches.len().max(1) as f32);
+        let pos = if sum > 1e-5 {
+            (center / sum).with_y(ground_y + 0.5 * self.length)
+        } else {
+            Vec3::new(self.corner[0] + 0.5 * self.size(), ground_y, self.corner[1] + 0.5 * self.size())
+        };
+        (pos, (avg * self.length * 1.4).min(3.0))
+    }
+
     fn place(&self, i: usize) -> Vec3 {
         let at = |n: usize, low: f32| low + (n as f32 + 0.5) * self.cell;
         Vec3::new(at(i % self.count, self.corner[0]), self.length, at(i / self.count, self.corner[1]))

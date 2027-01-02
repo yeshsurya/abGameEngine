@@ -2,9 +2,10 @@
 
 use std::sync::Arc;
 
+use ab_audio::AudioEngine;
 use ab_ecs::{DrawItem, Scene};
 use ab_input::{InputState, KeyCode, PointerButton};
-use ab_math::{Camera3D, Vec2};
+use ab_math::{Camera3D, Vec2, Vec3};
 use ab_render::pbr_human::{GroundLight, HumanDrawCall, HumanLightRig, HumanMeshData, SkinnedVertex};
 use ab_render::sky::{CloudVolume, SkySettings};
 use ab_render::Renderer;
@@ -46,6 +47,11 @@ pub struct AppContext {
     pub scene: Scene,
     pub camera: Camera3D,
     pub input: InputState,
+    /// Real-time 3D physical & binaural spatial audio engine (`M` toggles mute by default).
+    pub audio: AudioEngine,
+    /// When `true` (the default), `ab_platform` syncs the binaural listener pose and Doppler
+    /// velocity from `self.camera` every frame.
+    pub sync_audio_listener: bool,
     /// Per-frame instanced draw items (e.g. particle systems) appended without ECS overhead.
     pub frame_draw_items: Vec<DrawItem>,
     pub viewport: (u32, u32),
@@ -71,6 +77,8 @@ impl AppContext {
             scene: Scene::new(),
             camera,
             input: InputState::new(),
+            audio: AudioEngine::new_headless(48_000.0),
+            sync_audio_listener: true,
             frame_draw_items: Vec::new(),
             viewport: (width, height),
             elapsed: 0.0,
@@ -185,6 +193,7 @@ struct AppRunner<G: Game> {
     proxy: EventLoopProxy<UserEvent>,
     last_frame: Instant,
     accumulator: f32,
+    last_camera_eye: Option<Vec3>,
 }
 
 impl<G: Game> AppRunner<G> {
@@ -200,6 +209,7 @@ impl<G: Game> AppRunner<G> {
             proxy,
             last_frame: Instant::now(),
             accumulator: 0.0,
+            last_camera_eye: None,
         }
     }
 
@@ -219,7 +229,33 @@ impl<G: Game> AppRunner<G> {
 
         self.ctx.elapsed += dt;
         self.ctx.frame_count += 1;
+        if self.ctx.input.is_key_just_pressed(KeyCode::M) {
+            self.ctx.audio.with_stage(|s| {
+                s.muted = !s.muted;
+                log::info!("ab_audio {}", if s.muted { "muted" } else { "unmuted" });
+            });
+        }
         self.game.update(&mut self.ctx, dt);
+
+        if self.ctx.sync_audio_listener {
+            let eye = self.ctx.camera.eye;
+            let fwd = (self.ctx.camera.target - eye).try_normalize().unwrap_or(Vec3::NEG_Z);
+            let up = self.ctx.camera.up;
+            let raw_vel = self
+                .last_camera_eye
+                .map_or(Vec3::ZERO, |prev| (eye - prev) / dt.max(1e-3));
+            // Ignore sudden camera teleports (e.g. switching lab scenes) so Doppler does not spike.
+            let vel = if raw_vel.length() < 95.0 { raw_vel } else { Vec3::ZERO };
+            self.last_camera_eye = Some(eye);
+            self.ctx.audio.with_stage(|stage| {
+                stage.listener.position = eye;
+                stage.listener.forward = fwd;
+                stage.listener.up = up;
+                stage.listener.velocity = stage.listener.velocity * 0.7 + vel * 0.3;
+            });
+        }
+        let interacted = self.ctx.input.any_interaction();
+        self.ctx.audio.pump(interacted);
 
         if let Some(renderer) = self.renderer.as_mut() {
             while self.ctx.uploaded_human_meshes < self.ctx.human_meshes.len() {
@@ -269,9 +305,11 @@ impl<G: Game> AppRunner<G> {
 impl<G: Game + 'static> ApplicationHandler<UserEvent> for AppRunner<G> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
+            self.ctx.audio.with_stage(|s| s.muted = false);
             self.game.on_resume();
             return;
         }
+        self.ctx.audio = AudioEngine::new_live();
 
         #[allow(unused_mut)]
         let mut attrs = Window::default_attributes()
@@ -361,9 +399,11 @@ impl<G: Game + 'static> ApplicationHandler<UserEvent> for AppRunner<G> {
 
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
         self.game.on_pause();
+        self.ctx.audio.with_stage(|s| s.muted = true);
         #[cfg(target_os = "android")]
         {
-            // Release GPU surface on Android backgrounding; recreated cleanly on resume.
+            // Release GPU surface and audio stream on Android backgrounding; recreated cleanly on resume.
+            self.ctx.audio = AudioEngine::new_headless(48_000.0);
             self.renderer = None;
             self.window = None;
             self.ctx.uploaded_human_meshes = 0;
@@ -469,6 +509,7 @@ fn map_key(code: WinitKey) -> Option<KeyCode> {
         WinitKey::KeyR => Some(KeyCode::R),
         WinitKey::KeyP => Some(KeyCode::P),
         WinitKey::KeyB => Some(KeyCode::B),
+        WinitKey::KeyM => Some(KeyCode::M),
         WinitKey::ArrowUp => Some(KeyCode::Up),
         WinitKey::ArrowDown => Some(KeyCode::Down),
         WinitKey::ArrowLeft => Some(KeyCode::Left),

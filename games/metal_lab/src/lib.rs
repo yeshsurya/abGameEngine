@@ -60,6 +60,7 @@ pub struct MetalLabGame {
     fixed_yaw: Option<f32>,
     pitch: f32,
     distance: f32,
+    ear: PhysicsEar,
 }
 
 impl Default for MetalLabGame {
@@ -86,6 +87,7 @@ impl Default for MetalLabGame {
             fixed_yaw: None,
             pitch: 0.32,
             distance: 4.6,
+            ear: PhysicsEar::new(),
         }
     }
 }
@@ -111,6 +113,7 @@ impl MetalLabGame {
 
     fn build(&mut self) {
         self.world = MetalWorld::default();
+        self.ear = PhysicsEar::new();
         self.shots.clear();
         self.torched.clear();
         (self.press, self.stroke) = (None, None);
@@ -480,6 +483,26 @@ impl Game for MetalLabGame {
         self.handle_input(ctx);
         self.frame += 1;
         self.simulate(f64::from(dt));
+        let forge_torch = (self.scene == 3 && self.torch).then_some(Vec3::new(0.0, 0.42, 0.0));
+        ctx.audio.with_stage(|stage| {
+            self.ear.listen_world(stage, &mut self.world, dt);
+            if let Some(at) = forge_torch {
+                stage.set_emitter(
+                    EmitterId(901),
+                    at,
+                    Vec3::ZERO,
+                    0.04,
+                    ContinuousKind::Fire {
+                        heat_power_w: 18_000.0,
+                        pyrolysis_crackle: 0.0,
+                        steam_kg_s: 0.0004,
+                        whirl_spin: 0.8,
+                    },
+                );
+            } else {
+                stage.remove_emitter(EmitterId(901));
+            }
+        });
         self.prepare_meshes(ctx);
 
         let focus = Vec3::new(0.0, 0.5, 0.0);

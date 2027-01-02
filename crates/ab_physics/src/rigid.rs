@@ -324,7 +324,8 @@ impl RigidBody {
         self.resting = 0.0;
     }
 
-    pub(crate) fn reach(&self) -> f64 {
+    /// Greatest distance from the center of mass to any point on the surface, m.
+    pub fn reach(&self) -> f64 {
         self.reach
     }
 
@@ -524,6 +525,8 @@ struct Point {
     friction_impulse: DVec3,
     /// Approach speed when first found, for the bounce. Zero once bounced.
     approach: f64,
+    /// Closing speed before first contact impulse, used once for acoustic impact emission.
+    unheard_speed: f64,
 }
 
 /// Contact between bodies `a` and `b`; `b` is the number of bodies for the floor.
@@ -547,6 +550,31 @@ pub struct Impact {
     pub speed: f64,
 }
 
+/// Acoustic collision event preserving both colliding body handles and delivered normal impulse,
+/// recorded down to gentle thuds (`0.08 m/s`) without draining [`Impact`]s.
+#[derive(Clone, Copy, Debug)]
+pub struct Blow {
+    pub position: DVec3,
+    pub normal: DVec3,
+    /// Normal closing speed at contact onset, m/s.
+    pub speed: f64,
+    /// Initial normal impulse, N s.
+    pub impulse: f64,
+    pub a: usize,
+    /// `None` when `a` struck the floor.
+    pub b: Option<usize>,
+}
+
+/// Active sliding contact between two bodies (or a body and the floor), for frictional sound.
+#[derive(Clone, Copy, Debug)]
+pub struct Rub {
+    pub position: DVec3,
+    pub normal_force: f64,
+    pub slide_speed: f64,
+    pub a: usize,
+    pub b: Option<usize>,
+}
+
 /// Rigid bodies on an optional floor at `y = 0`.
 #[derive(Clone, Debug)]
 pub struct RigidWorld {
@@ -564,6 +592,7 @@ pub struct RigidWorld {
     /// Length of the last step, s.
     last: f64,
     impacts: Vec<Impact>,
+    blows: Vec<Blow>,
     manifolds: Vec<Manifold>,
     age: usize,
 }
@@ -579,6 +608,7 @@ impl Default for RigidWorld {
             felt: Gravity::EARTH,
             last: 0.0,
             impacts: Vec::new(),
+            blows: Vec::new(),
             manifolds: Vec::new(),
             age: 0,
         }
@@ -602,6 +632,54 @@ impl RigidWorld {
     /// Blows since the last call.
     pub fn take_impacts(&mut self) -> Vec<Impact> {
         std::mem::take(&mut self.impacts)
+    }
+
+    /// Acoustic blows since the last call (independent of [`Self::take_impacts`]).
+    pub fn take_blows(&mut self) -> Vec<Blow> {
+        std::mem::take(&mut self.blows)
+    }
+
+    /// Active sliding contacts with non-trivial normal load and tangential slip speed.
+    pub fn rubs(&self) -> Vec<Rub> {
+        if self.last <= 0.0 {
+            return Vec::new();
+        }
+        let n = self.bodies.len();
+        let rate = 1.0 / self.last;
+        let mut out = Vec::new();
+        for m in &self.manifolds {
+            let mut force = 0.0_f64;
+            let mut pos = DVec3::ZERO;
+            let mut max_slide = 0.0_f64;
+            let mut count = 0_usize;
+            for p in &m.points {
+                if p.normal_impulse <= 0.0 {
+                    continue;
+                }
+                let (ra, rb) = self.arms(m, p);
+                let world_p = self.bodies[m.a].position + ra;
+                let va = self.bodies[m.a].velocity_at(world_p);
+                let vb = self.bodies.get(m.b).map_or(DVec3::ZERO, |b| b.velocity_at(b.position + rb));
+                let rel = va - vb;
+                let slide = (rel - m.normal * rel.dot(m.normal)).length();
+                if slide > 0.03 {
+                    force += p.normal_impulse * rate;
+                    pos += world_p;
+                    max_slide = max_slide.max(slide);
+                    count += 1;
+                }
+            }
+            if count > 0 && force > 0.05 {
+                out.push(Rub {
+                    position: pos / count as f64,
+                    normal_force: force,
+                    slide_speed: max_slide,
+                    a: m.a,
+                    b: (m.b < n).then_some(m.b),
+                });
+            }
+        }
+        out
     }
 
     /// Advances by `dt` seconds in steps of at most 1/480 s.
@@ -789,6 +867,19 @@ impl RigidWorld {
                 let total = (p.normal_impulse + change).max(0.0);
                 let impulse = m.normal * (total - p.normal_impulse);
                 m.points[k].normal_impulse = total;
+                if push && p.unheard_speed > 0.08 && total > 0.0 {
+                    m.points[k].unheard_speed = 0.0;
+                    if self.blows.len() < 96 {
+                        self.blows.push(Blow {
+                            position: self.bodies[m.a].position + ra,
+                            normal: m.normal,
+                            speed: p.unheard_speed,
+                            impulse: total,
+                            a: m.a,
+                            b: (m.b < self.bodies.len()).then_some(m.b),
+                        });
+                    }
+                }
                 motions[m.a].kick(impulse, ra);
                 motions[m.b].kick(-impulse, rb);
 
@@ -904,15 +995,17 @@ impl RigidWorld {
             let (pb, qb) = body_b.map_or(still, |b| (b.position, b.rotation));
             let near = 0.1 * self.bodies[a].reach.min(body_b.map_or(f64::MAX, |b| b.reach));
             for (on_a, on_b) in points {
+                let approach = {
+                    let vb = body_b.map_or(DVec3::ZERO, |b| b.velocity_at(on_b));
+                    (self.bodies[a].velocity_at(on_a) - vb).dot(normal).min(0.0)
+                };
                 let mut p = Point {
                     on_a: qa.inverse() * (on_a - pa),
                     on_b: qb.inverse() * (on_b - pb),
                     normal_impulse: 0.0,
                     friction_impulse: DVec3::ZERO,
-                    approach: {
-                        let vb = body_b.map_or(DVec3::ZERO, |b| b.velocity_at(on_b));
-                        (self.bodies[a].velocity_at(on_a) - vb).dot(normal).min(0.0)
-                    },
+                    approach,
+                    unheard_speed: -approach,
                 };
                 let same = previous.iter().flat_map(|m| &m.points).find(|o| o.on_a.distance(p.on_a) < near);
                 if let Some(o) = same {
@@ -920,6 +1013,9 @@ impl RigidWorld {
                     p.friction_impulse = o.friction_impulse;
                     if o.normal_impulse > 0.0 {
                         p.approach = 0.0;
+                        p.unheard_speed = 0.0;
+                    } else if o.unheard_speed == 0.0 {
+                        p.unheard_speed = 0.0;
                     }
                 }
                 manifold.points.push(p);

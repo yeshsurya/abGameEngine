@@ -8,6 +8,7 @@ license.workspace = true
 ab_math.workspace = true
 ab_ecs.workspace = true
 ab_input.workspace = true
+ab_audio.workspace = true
 ab_render.workspace = true
 winit.workspace = true
 wgpu.workspace = true

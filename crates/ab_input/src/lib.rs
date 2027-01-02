@@ -14,6 +14,7 @@ pub enum KeyCode {
     R,
     P,
     B,
+    M,
     Up,
     Down,
     Left,
@@ -178,6 +179,14 @@ impl InputState {
             return self.pointer_delta;
         }
         Vec2::ZERO
+    }
+
+    /// True if any key, pointer button, or touch happened this frame (used to unlock WebAudio).
+    pub fn any_interaction(&self) -> bool {
+        !self.keys_just_pressed.is_empty()
+            || !self.buttons_just_pressed.is_empty()
+            || self.tapped_this_frame
+            || !self.touches.is_empty()
     }
 
     /// Unified primary action trigger (Spacebar, quick touch tap, or Right click).

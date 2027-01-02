@@ -130,6 +130,7 @@ pub struct WoodLabGame {
     pitch: f32,
     distance: f32,
     focus: Vec3,
+    ear: PhysicsEar,
 }
 
 impl Default for WoodLabGame {
@@ -176,6 +177,7 @@ impl Default for WoodLabGame {
             pitch: 0.2,
             distance: 6.0,
             focus: Vec3::ZERO,
+            ear: PhysicsEar::new(),
         }
     }
 }
@@ -756,6 +758,25 @@ impl Game for WoodLabGame {
     fn update(&mut self, ctx: &mut AppContext, dt: f32) {
         self.handle_input(ctx, dt);
         self.simulate(f64::from(dt));
+        for p in &self.pieces {
+            let charred = f64::from(u8::from(p.timber.skin() > 573.0)) * 0.35;
+            self.ear.set_wood_body(p.body, &p.timber.wood, p.timber.moisture(), charred);
+        }
+        ctx.audio.with_stage(|stage| {
+            if self.scene == SNOW && self.snow > 1.0 {
+                stage.medium.ground_resistivity = ab_engine::audio::ground_resistivity::FRESH_SNOW;
+            }
+            self.ear.listen_world(stage, &mut self.world, dt);
+            self.ear.listen_fire(stage, &self.fire);
+            let tree_fires: Vec<(&TreeFire, Vec3)> = self
+                .trees
+                .iter()
+                .filter_map(|t| t.fire.as_ref().map(|f| (f, t.at)))
+                .collect();
+            self.ear.listen_wildfire(stage, self.grass.as_ref(), &tree_fires, &[]);
+            let mut sways: Vec<(&mut Sway, Vec3)> = self.trees.iter_mut().map(|t| (&mut t.sway, t.at)).collect();
+            self.ear.listen_plants(stage, &mut sways, Some((&self.meadow, 0.0)));
+        });
         if self.frame == 0 {
             for t in &self.trees {
                 ctx.replace_human_mesh(t.meshes.bark, bark_mesh(&t.tree, &t.sway));

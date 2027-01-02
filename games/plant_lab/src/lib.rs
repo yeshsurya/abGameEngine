@@ -112,6 +112,7 @@ pub struct PlantLabGame {
     distance: f32,
     focus: Vec3,
     changed: Vec<usize>,
+    ear: PhysicsEar,
 }
 
 impl Default for PlantLabGame {
@@ -151,6 +152,7 @@ impl Default for PlantLabGame {
             distance: 8.0,
             focus: Vec3::ZERO,
             changed: Vec::new(),
+            ear: PhysicsEar::new(),
         }
     }
 }
@@ -642,6 +644,15 @@ impl Game for PlantLabGame {
         self.handle_input(ctx, dt);
         self.frame += 1;
         self.simulate(dt);
+        ctx.audio.with_stage(|stage| {
+            self.ear.listen_world(stage, &mut self.world, dt);
+            let mut sways: Vec<(&mut Sway, Vec3)> = if self.scene == GROWTH {
+                self.models.iter_mut().map(|m| (&mut m.sway, Vec3::ZERO)).collect()
+            } else {
+                self.trees.iter_mut().map(|t| (&mut t.sway, t.at)).collect()
+            };
+            self.ear.listen_plants(stage, &mut sways, Some((&self.meadow, 0.0)));
+        });
         if self.frame % 300 == 0 {
             ab_engine::log::info!("{}", self.describe());
         }

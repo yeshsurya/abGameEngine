@@ -126,6 +126,7 @@ pub struct Sway {
     weights: Vec<f64>,
     left: f64,
     broken: Vec<Broken>,
+    heard_broken: Vec<Broken>,
     /// Highest stress over strength at any joint in the last step.
     pub strain: f32,
 }
@@ -248,6 +249,7 @@ impl Sway {
             weights: Vec::new(),
             left: 0.0,
             broken: Vec::new(),
+            heard_broken: Vec::new(),
             strain: 0.0,
         };
         out.assemble();
@@ -529,7 +531,7 @@ impl Sway {
             }
         }
         let mass = mass.max(1e-6);
-        self.broken.push(Broken {
+        let brk = Broken {
             limb,
             middle: (middle / mass).as_vec3(),
             velocity: (push / mass).as_vec3(),
@@ -538,7 +540,11 @@ impl Sway {
             radius: self.limbs[limb].radius as f32,
             end: end.as_vec3(),
             limbs: limbs.clone(),
-        });
+        };
+        if self.heard_broken.len() < 32 {
+            self.heard_broken.push(brk.clone());
+        }
+        self.broken.push(brk);
         for b in limbs {
             self.limbs[b].gone = true;
             self.limbs[b].speed = DVec3::ZERO;
@@ -550,6 +556,38 @@ impl Sway {
     /// Limbs that broke off since the last call.
     pub fn take_broken(&mut self) -> Vec<Broken> {
         std::mem::take(&mut self.broken)
+    }
+
+    /// Limbs that broke off since the last acoustic poll (independent of [`Self::take_broken`]).
+    pub fn take_heard_broken(&mut self) -> Vec<Broken> {
+        std::mem::take(&mut self.heard_broken)
+    }
+
+    /// Crown center (m) and dimensionless canopy rustle power from moving leafy limbs.
+    pub fn canopy_activity(&self, tree_origin: Vec3) -> (Vec3, f32) {
+        let mut center = DVec3::ZERO;
+        let mut weight = 0.0_f64;
+        let mut rustle = 0.0_f64;
+        let leafy = f64::from(self.leafiness.clamp(0.0, 1.0));
+        for l in &self.limbs {
+            if l.gone {
+                continue;
+            }
+            let w = l.leaves * leafy * l.green + 0.12 * l.wood;
+            if w <= 0.0 {
+                continue;
+            }
+            let tip_speed = l.speed.length() * (l.sail - l.pivot).length().max(0.3);
+            rustle += w * tip_speed * tip_speed;
+            center += l.sail * w;
+            weight += w;
+        }
+        let pos = if weight > 1e-6 {
+            tree_origin + (center / weight).as_vec3()
+        } else {
+            tree_origin + Vec3::Y * 2.5
+        };
+        (pos, (rustle as f32 * 0.35).min(4.0))
     }
 
     /// Whether a limb has broken off.

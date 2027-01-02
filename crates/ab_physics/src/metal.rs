@@ -229,6 +229,15 @@ pub struct Break {
     pub molten: bool,
 }
 
+/// Impact of a rigid body or floor against a [`MetalFrame`], recorded for modal acoustics.
+#[derive(Clone, Copy, Debug)]
+pub struct FrameBlow {
+    pub position: DVec3,
+    pub speed: f64,
+    pub node: usize,
+    pub body: Option<usize>,
+}
+
 /// Steady contact of a node or element middle with a rigid body or the floor.
 #[derive(Clone, Copy)]
 struct Contact {
@@ -259,6 +268,9 @@ pub struct MetalFrame {
     /// Runs heating and cooling faster than motion, so a bar need not take minutes to warm up.
     pub heat_speed: f64,
     breaks: Vec<Break>,
+    heard_breaks: Vec<Break>,
+    frame_blows: Vec<FrameBlow>,
+    blow_cooldown: f64,
     calm: f64,
     asleep: bool,
     /// Sum of outside forces last step; a change wakes the frame.
@@ -298,6 +310,9 @@ impl MetalFrame {
             gravity: Gravity::EARTH,
             heat_speed: 1.0,
             breaks: Vec::new(),
+            heard_breaks: Vec::new(),
+            frame_blows: Vec::new(),
+            blow_cooldown: 0.0,
             calm: 0.0,
             asleep: false,
             loads: DVec3::ZERO,
@@ -442,6 +457,16 @@ impl MetalFrame {
     /// Elements that broke since the last call.
     pub fn take_breaks(&mut self) -> Vec<Break> {
         std::mem::take(&mut self.breaks)
+    }
+
+    /// Elements that broke since the last acoustic poll (independent of [`Self::take_breaks`]).
+    pub fn take_heard_breaks(&mut self) -> Vec<Break> {
+        std::mem::take(&mut self.heard_breaks)
+    }
+
+    /// Impacts on this frame since the last acoustic poll.
+    pub fn take_frame_blows(&mut self) -> Vec<FrameBlow> {
+        std::mem::take(&mut self.frame_blows)
     }
 
     pub fn mass(&self) -> f64 {
@@ -763,7 +788,32 @@ impl MetalFrame {
 
     /// One step, split in two up to three times over when a blow is too violent to solve at once.
     fn advance(&mut self, h: f64, bodies: &mut [RigidBody], floor: Option<f64>, splits: u32) {
+        self.blow_cooldown = (self.blow_cooldown - h).max(0.0);
         let contacts = self.contacts(h, bodies, floor);
+        if splits == 0 && self.blow_cooldown <= 0.0 {
+            let mut best: Option<FrameBlow> = None;
+            for c in &contacts {
+                // `push < 0.0` means the body is entering the contact margin during this substep.
+                if c.push < 0.0 {
+                    let v_frame: DVec3 = c.nodes.iter().map(|&(n, w)| self.nodes[n].velocity * w).sum();
+                    let closing = (c.surface - v_frame).dot(c.normal);
+                    if closing > 0.18 && best.is_none_or(|b| closing > b.speed) {
+                        best = Some(FrameBlow {
+                            position: c.at,
+                            speed: closing,
+                            node: c.nodes[0].0,
+                            body: c.body,
+                        });
+                    }
+                }
+            }
+            if let Some(hit) = best {
+                if self.frame_blows.len() < 48 {
+                    self.frame_blows.push(hit);
+                }
+                self.blow_cooldown = 0.025;
+            }
+        }
         let moved = contacts.iter().any(|c| {
             c.body.is_some_and(|b| {
                 let b = &bodies[b];
@@ -869,11 +919,15 @@ impl MetalFrame {
             }
             if e.broken && !old.broken {
                 let [a, b] = [&self.nodes[a], &self.nodes[b]];
-                self.breaks.push(Break {
+                let brk = Break {
                     position: (a.position + b.position) / 2.0,
                     element: i,
                     molten: (a.temperature + b.temperature) / 2.0 >= self.metal.melting,
-                });
+                };
+                self.breaks.push(brk);
+                if self.heard_breaks.len() < 64 {
+                    self.heard_breaks.push(brk);
+                }
             }
         }
 

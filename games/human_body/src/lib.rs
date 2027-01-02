@@ -114,6 +114,8 @@ pub struct HumanBodyGame {
     view: View,
     walk: WalkCycle,
     time: f32,
+    last_step_half: u32,
+    ear: PhysicsEar,
     yaw: f32,
     pitch: f32,
     distance: f32,
@@ -139,6 +141,8 @@ impl Default for HumanBodyGame {
             view: View::BodyAndBones,
             walk: WalkCycle::default(),
             time: 0.0,
+            last_step_half: 0,
+            ear: PhysicsEar::new(),
             yaw: 0.75,
             pitch: 0.10,
             distance: 3.6,
@@ -522,6 +526,23 @@ impl Game for HumanBodyGame {
             }
         }
         let world = self.animate(dt);
+        if self.actor.is_none() && self.motion == Motion::Walk && self.physics != Physics::Limp {
+            let half_steps = (self.walk.phase * 2.0).floor() as u32;
+            if half_steps != self.last_step_half {
+                self.last_step_half = half_steps;
+                let slot = self.slot();
+                let mass = self.mannequins[slot].as_ref().map_or(70.0, |m| m.body.composition.mass);
+                let foot_pos = Vec3::new(
+                    self.walk.root.x + if half_steps % 2 == 0 { -0.11 } else { 0.11 },
+                    0.0,
+                    self.walk.root.z,
+                );
+                ctx.audio.with_stage(|stage| {
+                    stage.medium.ground_resistivity = ab_engine::audio::ground_resistivity::ROCK;
+                    self.ear.emit_footstep(stage, foot_pos, mass, self.walk.cadence * 1.15);
+                });
+            }
+        }
         let root = if self.actor.is_some() {
             Vec3::ZERO
         } else {

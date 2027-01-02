@@ -9,6 +9,7 @@ ab_math.workspace = true
 ab_ecs.workspace = true
 ab_input.workspace = true
 ab_assets.workspace = true
+ab_audio.workspace = true
 ab_animation.workspace = true
 ab_particles.workspace = true
 ab_physics.workspace = true

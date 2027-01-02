@@ -100,6 +100,7 @@ pub struct FireLabGame {
     pitch: f32,
     distance: f32,
     focus: Vec3,
+    ear: PhysicsEar,
 }
 
 impl Default for FireLabGame {
@@ -138,6 +139,7 @@ impl Default for FireLabGame {
             pitch: 0.2,
             distance: 40.0,
             focus: Vec3::ZERO,
+            ear: PhysicsEar::new(),
         }
     }
 }
@@ -461,6 +463,46 @@ impl Game for FireLabGame {
         self.handle_input(ctx, dt);
         self.simulate(f64::from(dt));
         self.meadow.step(dt, &self.wind, &[]);
+        ctx.audio.with_stage(|stage| {
+            stage.medium.temperature = WARM;
+            stage.medium.humidity = DAMP;
+            stage.medium.wind = self.wind.at(stage.listener.position.as_dvec3()).as_vec3();
+            stage.obstacles.clear();
+            for b in &self.wind.breaks {
+                let base = self.land.height(0.5 * (b.from[0] + b.to[0]), 0.5 * (b.from[1] + b.to[1]));
+                stage.obstacles.push(AcousticObstacle::Wall {
+                    from: b.from,
+                    to: b.to,
+                    base,
+                    height: b.tall,
+                });
+            }
+            let tree_fires: Vec<(&TreeFire, Vec3)> = self.trees.iter().map(|t| (&t.fire, t.at)).collect();
+            self.ear.listen_wildfire(
+                stage,
+                self.grass.as_ref(),
+                &tree_fires,
+                &self.wind.fires.whirls,
+            );
+            if self.scene == WHIRL && self.wind.fires.whirls.is_empty() {
+                stage.set_emitter(
+                    EmitterId(902),
+                    Vec3::Y * 0.8,
+                    Vec3::ZERO,
+                    0.05,
+                    ContinuousKind::Fire {
+                        heat_power_w: PAN_POWER[self.rich],
+                        pyrolysis_crackle: 0.15,
+                        steam_kg_s: 0.0,
+                        whirl_spin: 0.0,
+                    },
+                );
+            } else {
+                stage.remove_emitter(EmitterId(902));
+            }
+            let mut sways: Vec<(&mut Sway, Vec3)> = self.trees.iter_mut().map(|t| (&mut t.sway, t.at)).collect();
+            self.ear.listen_plants(stage, &mut sways, Some((&self.meadow, 0.0)));
+        });
         if self.frame == 0 {
             for t in &self.trees {
                 ctx.replace_human_mesh(t.meshes.bark, bark_mesh(&t.tree, &t.sway));

@@ -95,6 +95,7 @@ pub struct WindLabGame {
     pitch: f32,
     distance: f32,
     focus: Vec3,
+    ear: PhysicsEar,
 }
 
 impl Default for WindLabGame {
@@ -128,6 +129,7 @@ impl Default for WindLabGame {
             pitch: 0.2,
             distance: 8.0,
             focus: Vec3::ZERO,
+            ear: PhysicsEar::new(),
         }
     }
 }
@@ -547,6 +549,9 @@ impl Game for WindLabGame {
         self.handle_input(ctx, dt);
         self.frame += 1;
         self.simulate(f64::from(dt));
+        ctx.audio.with_stage(|stage| {
+            self.ear.listen_world(stage, &mut self.world, dt);
+        });
         if self.frame % 240 == 0 {
             ab_engine::log::info!("Wind {:.1} m/s", self.speed);
         }

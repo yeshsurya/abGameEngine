@@ -14,7 +14,7 @@
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-2021-orange?style=for-the-badge&logo=rust&logoColor=white" alt="Rust 2021" /></a>
   <a href="https://wgpu.rs/"><img src="https://img.shields.io/badge/wgpu-24.0-5C4EE5?style=for-the-badge&logo=webgpu&logoColor=white" alt="wgpu 24" /></a>
   <img src="https://img.shields.io/badge/Targets-Windows%20%7C%20WASM%20%7C%20Android-0ea5e9?style=for-the-badge" alt="Cross-Platform Targets" />
-  <img src="https://img.shields.io/badge/Labs-11%20Interactive%20Demos-10b981?style=for-the-badge" alt="11 Interactive Demos" />
+  <img src="https://img.shields.io/badge/Labs-16%20Interactive%20Demos-10b981?style=for-the-badge" alt="16 Interactive Demos" />
   <img src="https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-slate?style=for-the-badge" alt="MIT OR Apache-2.0 License" />
 </p>
 
@@ -136,14 +136,28 @@ An interconnected planetary physics layer spanning `ab_physics`, `ab_math`, `ab_
 
 ---
 
+### 6. First-Principles Physical & Binaural Spatial Acoustics
+
+`ab_audio` and `ab_engine::sound::PhysicsEar` synthesize all sound live from physical equations and live constitutive parameters — zero canned sample files — across Desktop (`cpal`), WebAssembly (WebAudio), and Android (`AAudio`):
+
+- **Atmospheric Medium & Obstacles (`medium`)** — Thermodynamic speed of sound in moist air, **ISO 9613-1** oxygen/nitrogen vibrational relaxation absorption, **Delany-Bazley** porous ground reflection (rock, wet soil, sand, grass, fresh snow), and **Maekawa** Fresnel knife-edge barrier diffraction behind walls and structures.
+- **Spherical-Head Binaural Spatializer (`binaural`)** — **Woodworth-Schlosberg** interaural time difference (ITD), **Brown-Duda** spherical-head diffraction shadow (ILD), retarded wavefront propagation delay (`r / c_eff`), and wind-advected classical Doppler pitch shift.
+- **Modal Matter, Fracture & Friction (`matter`)** — **Hertzian** elastic contact duration and half-sine force spectrum exciting **Euler-Bernoulli beam**, **Kirchhoff plate**, and **Lamb spheroid** eigenmodes sensitive to alloy, wood species, moisture, and red-hot thermal softening, plus brittle/fibrous fracture avalanches and stick-slip friction.
+- **Hydrodynamic, Aero, Fire & 3D Thunder Acoustics (`fluid`, `nature`)** — **Minnaert / Devin** chirped entrained air bubbles for plunges, streams, rain, and breaking swells; **Strouhal / Curle** `U^6` vortex-shedding wind tones and canopy leaf/grass rustle; **Strahle** combustion plume roar, pyrolysis crackle, and boiling steam hiss; and **Few / Ribner-Roy** retarded N-wave thunder integrated across all 3D lightning segments.
+
+> **Try it:** `cargo run -p ab_cli -- run --game sound_lab --release` (or press `M` to toggle audio in any physics lab)
+
+---
+
 <a id="interactive-labs"></a>
 
 ## Interactive Labs
 
-Explore all **15 playable sandboxes** included in the workspace:
+Explore all **16 playable sandboxes** included in the workspace:
 
 | Lab | Showcase Highlights | Key Controls | Launch Command |
 | :--- | :--- | :--- | :--- |
+| **`sound_lab`** | Modal alloy/wood chimes & thermal pitch drop, Maekawa wall diffraction, binaural Doppler flyby, Minnaert bubbles, 3D retarded thunder | `1`–`5` scene · `Space` act · `E` heat/far bolt · `Q` ground/jet · `Up`/`Down` speed · `M` mute | `cargo run -p ab_cli -- run --game sound_lab --release` |
 | **`human_showcase`** | Skin SSS, wet-cornea eyes, 15K-strand XPBD hair, FACS expressions, facial proportions | `1`–`3` lighting · `Space` expressions · `E` SSS A/B · `P` proportions · `W` wind | `cargo run -p ab_cli -- run --game human_showcase --release` |
 | **`human_body`** | 52-joint anatomical mannequin, walking, 104 muscles, active ragdoll, custom `.glb` viewer | `Space` motion · `P` physics · `E` push · `B` bones/muscles · `1`–`3` build · `Tab` sex | `cargo run -p ab_cli -- run --game human_body --release` |
 | **`metal_lab`** | Roller impacts, dented sheet, pyramid stack, thermal forge & press, crash frame | `1`–`5` scene · `Space` act · `Q` alloy · `E` torch · `R` restart | `cargo run -p ab_cli -- run --game metal_lab --release` |
@@ -193,6 +207,7 @@ flowchart TB
         PHYS["ab_physics<br/>Rigid • Metal • APIC Water • Sea • Sky • Wind • Weather"]
         PLNT["ab_plants<br/>Photosynthesis • Tree Growth • Sway • Meadow"]
         PART["ab_particles<br/>Ballistic • XPBD • SPH Fluid"]
+        AUD["ab_audio<br/>Binaural • Modal • Minnaert • Thunder"]
         REND["ab_render<br/>wgpu PBR • Skin SSS • Marschner Hair • Volumetric Sky"]
     end
 
@@ -206,13 +221,13 @@ flowchart TB
 
     Games --> ENG
     CLI -.-> Games
-    ENG --> ANIM & PHYS & PLNT & PART & REND & PLAT
-    ANIM & PHYS & PLNT & PART & REND --> MATH & ECS & ASSETS
-    PLAT --> INPUT & REND
+    ENG --> ANIM & PHYS & PLNT & PART & AUD & REND & PLAT
+    ANIM & PHYS & PLNT & PART & AUD & REND --> MATH & ECS & ASSETS
+    PLAT --> INPUT & AUD & REND
 ```
 
 <details>
-<summary><strong>Workspace Crate Reference (12 Crates)</strong></summary>
+<summary><strong>Workspace Crate Reference (13 Crates)</strong></summary>
 
 | Crate | Responsibility |
 | :--- | :--- |
@@ -220,6 +235,7 @@ flowchart TB
 | `crates/ab_ecs` | Lightweight entities, scene graph, materials, and transform hierarchy |
 | `crates/ab_input` | Unified keyboard, mouse, touch drag, and virtual pad input |
 | `crates/ab_assets` | Unified `AssetSource`, PNG/JPEG decoding, and glTF 2.0 (`.glb`) loader with tangents, skinning weights, skeletons, animations, and morph targets |
+| `crates/ab_audio` | First-principles physical & binaural spatial acoustics: ISO 9613-1 air, Delany-Bazley ground, Maekawa diffraction, Woodworth/Brown-Duda binaural ear, Hertz/Euler-Bernoulli modal impacts, Minnaert bubbles, Strouhal/Curle wind, Strahle fire, and 3D retarded thunder |
 | `crates/ab_animation` | 64-bone GPU skinning palette, SLERP clip blending, Two-Bone IK, look-at, FACS rig, 52-joint `Humanoid`, `WalkCycle`, `BodyComposition`, 104-unit `Musculature`, 17-body `Ragdoll`, and facial proportion tools |
 | `crates/ab_particles` | Multi-level 3D particles: `BallisticSystem`, `PbdSystem` (3D spatial hash granular + XPBD cloth/ropes/soft-bodies), and `SphFluidSystem` |
 | `crates/ab_physics` | `RigidWorld`, `MetalFrame`, alloy `material` library, `Wood`/`Timber`, `Fire`, `FireAir`, `Embers`, `Smoke`, `Ground`, `Grains`, `Drift`, `DustStorm`, `Blast`, `Lava`, APIC `Water`, `Sea`, `Sky`, `Wind`, `AirFlow`, `Region`, `sun`, `Lightning`, `Wing`, and unified `PhysicsWorld` |
@@ -323,6 +339,7 @@ Every simulation module is built against published literature and verified with 
 - **Wind & Aerodynamics** — Davenport & Wieringa surface roughness, IEC 61400-1 von Karman gust spectra, Hoerner & NASA drag coefficients, and Sawicki, Hubbard & Stronge Magnus lift. Validated against sports ball terminal velocities (Clanet 2015), cube wake shelter length (Hearst et al. 2016), and vortex shedding behind a square post.
 - **Gravity** — Surface gravities from NASA's Planetary Fact Sheet; tested against analytical free-fall times, circular orbits, and Archimedes floating depth.
 - **Botany & Photosynthesis** — Bud competition after Palubicki et al. (2009) & Borchert & Honda; photosynthesis after Farquhar et al. (1980), Bernacchi et al. (2001), Medlyn et al. (2002, 2011), and Lin et al. (2015); leaf ageing after Wilson et al. (2001); sugar stores after Furze et al. (2019); bud chill/heat after Fu et al. (2012) & *Frontiers in Horticulture* (2023); grass evapotranspiration after Priestley & Taylor (1972). Validated against Irish pasture yields (Teagasc), tree sway frequencies (Moore & Maguire 2004), cantilever beam oscillation, and windthrow breaking thresholds (Virot et al. 2016).
+- **Physical & Spatial Acoustics** (`crates/ab_audio`) — Moist-air sound speed after Cramer (1993); atmospheric absorption after ISO 9613-1:1993 / Bass et al. (1995); porous ground reflection after Delany & Bazley (1970); barrier diffraction after Maekawa (1968); spherical-head ITD after Woodworth & Schlosberg (1954) and head-shadow ILD after Brown & Duda (1998) with head radius from Algazi et al. (2001); elastic impact pulses after Hertz (1882), Chaigne & Doutaut (1997), and van den Doel, Kry & Pai (2001); beam/plate/sphere eigenmodes after Euler-Bernoulli, Kirchhoff, and Lamb (1882); bubble acoustics after Minnaert (1933), Devin (1959), and van den Doel (2005); Aeolian vortex tones after Strouhal (1878) and Curle (1955); flame acoustics after Strahle (1971); and 3D tortuous-channel thunder after Few (1969, 1975) and Ribner & Roy (1982). Validated against ISO 9613-1 tables, analytical beam fundamentals, Hertz contact scaling, Minnaert's `3.26 m Hz` relation, Curle's `U^6` law, Woodworth ITD, and speed-of-sound thunder arrival timelines.
 
 </details>
 

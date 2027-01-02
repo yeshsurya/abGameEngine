@@ -353,6 +353,52 @@ impl Ground {
         }
     }
 
+    /// Energy-weighted 3D center, clear-water stream hydraulic power (W), and mudflow shear power (W).
+    pub fn acoustic_flow(&self) -> (DVec3, f32, f32) {
+        let [n, m] = self.count;
+        let dx = self.cell;
+        let mut center = DVec3::ZERO;
+        let mut total_w = 0.0_f64;
+        let mut water_power = 0.0_f32;
+        let mut mud_power = 0.0_f32;
+
+        for k in 0..m {
+            for i in 0..n {
+                let idx = i + k * n;
+                let c = &self.columns[idx];
+                if c.flow <= FILM * 2.0 {
+                    continue;
+                }
+                let qx = 0.5 * (self.east[i + k * (n + 1)].abs() + self.east[i + 1 + k * (n + 1)].abs());
+                let qz = 0.5 * (self.south[idx].abs() + self.south[i + (k + 1) * n].abs());
+                let q = qx.hypot(qz);
+                if q <= 1e-5 {
+                    continue;
+                }
+                let speed = (q / c.flow.max(0.005)).min(12.0);
+                let share = (c.silt / c.flow.max(1e-4)).clamp(0.0, 0.65);
+                let rho = WATER * (1.0 - share) + GRAINS * share;
+                // Bed & internal dissipation rate per cell ~ rho * g * Q * dx * friction_slope.
+                let slope_est = (ROUGH * ROUGH * speed * speed / c.flow.max(0.008).powf(4.0 / 3.0)).min(0.8);
+                let cell_power = rho * G * q * dx * slope_est.max(0.01);
+                let muddiness = ((share - 0.18) / 0.22).clamp(0.0, 1.0);
+                water_power += cell_power * (1.0 - muddiness);
+                mud_power += cell_power * muddiness;
+                let [x, z] = self.place(idx);
+                let w = f64::from(cell_power);
+                center += DVec3::new(f64::from(x), f64::from(c.top + c.flow), f64::from(z)) * w;
+                total_w += w;
+            }
+        }
+        let pos = if total_w > 1e-5 {
+            center / total_w
+        } else {
+            let [x0, z0] = self.corner;
+            DVec3::new(f64::from(x0 + 0.5 * n as f32 * dx), 0.0, f64::from(z0 + 0.5 * m as f32 * dx))
+        };
+        (pos, water_power, mud_power)
+    }
+
     /// Lets time pass for soil and flow. Bodies are handled by [`crate::PhysicsWorld`].
     pub fn step(&mut self, dt: f32) {
         let falls = self.rain / 3.6e6 * self.haste * dt;

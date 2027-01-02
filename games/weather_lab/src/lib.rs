@@ -84,6 +84,7 @@ pub struct WeatherLabGame {
     pitch: f32,
     distance: f32,
     fixed_look: Option<[f32; 2]>,
+    ear: PhysicsEar,
 }
 
 impl Default for WeatherLabGame {
@@ -122,6 +123,7 @@ impl Default for WeatherLabGame {
             pitch: 0.2,
             distance: 8.0,
             fixed_look: None,
+            ear: PhysicsEar::new(),
         }
     }
 }
@@ -614,6 +616,12 @@ impl Game for WeatherLabGame {
         self.take_forecast();
         self.frame += 1;
         self.simulate(f64::from(dt));
+        let sky_rep = self.sky.as_ref().map(LiveSky::report);
+        let surf_temp = (self.surface.temperature > 150.0).then_some(self.surface.temperature);
+        ctx.audio.with_stage(|stage| {
+            self.ear.listen_world(stage, &mut self.world, dt);
+            self.ear.listen_sky(stage, sky_rep.as_ref(), &self.lightning, surf_temp);
+        });
         if self.frame % 300 == 0 {
             ab_engine::log::info!("{}", self.describe());
         }

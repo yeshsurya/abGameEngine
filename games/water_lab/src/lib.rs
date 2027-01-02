@@ -79,6 +79,7 @@ pub struct WaterLabGame {
     pitch: f32,
     distance: f32,
     focus: Vec3,
+    ear: PhysicsEar,
 }
 
 impl Default for WaterLabGame {
@@ -106,6 +107,7 @@ impl Default for WaterLabGame {
             pitch: 0.3,
             distance: 5.0,
             focus: Vec3::ZERO,
+            ear: PhysicsEar::new(),
         }
     }
 }
@@ -413,6 +415,9 @@ impl Game for WaterLabGame {
         self.handle_input(ctx);
         self.frame += 1;
         self.simulate(f64::from(dt));
+        ctx.audio.with_stage(|stage| {
+            self.ear.listen_world(stage, &mut self.world, dt);
+        });
 
         ctx.camera.set_orbit(self.focus, self.distance, self.yaw, self.pitch);
         let air = Atmosphere { sun: Vec3::new(-0.55, 0.5, -0.65).normalize(), ..Default::default() };

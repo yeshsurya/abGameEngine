@@ -2,6 +2,7 @@
 
 pub use ab_animation as animation;
 pub use ab_assets as assets;
+pub use ab_audio as audio;
 pub use ab_ecs as ecs;
 pub use ab_input as input;
 pub use ab_math as math;
@@ -19,6 +20,7 @@ pub mod earth;
 pub mod ground;
 pub mod metal;
 pub mod plants;
+pub mod sound;
 pub mod timber;
 pub mod water;
 pub mod weather;
@@ -31,6 +33,7 @@ pub mod prelude {
     pub use crate::earth::{dusty_light, grains_mesh, lava_draw, lava_mesh, sand_streaks, stream_over, with_dust, worn_mesh};
     pub use crate::ground::{ground_draw, ground_mesh};
     pub use crate::metal::{metal_mesh, shape_mesh};
+    pub use crate::sound::PhysicsEar;
     pub use crate::timber::{beam_mesh, fire_mesh, smoke_shadow, timber_draw, timber_look, timber_mesh};
     pub use crate::water::{sea_mesh, water_mesh};
     pub use crate::wildfire::{grass_tongues, land_mesh, whirl_tongues};
@@ -41,6 +44,10 @@ pub mod prelude {
         WalkCycle,
     };
     pub use ab_assets::{AssetError, AssetSource, LoadedGltfScene, MemoryAssetSource};
+    pub use ab_audio::{
+        AcousticMaterial, AcousticObstacle, AudioEngine, ContinuousKind, EmitterId, Listener,
+        Medium, ModalBody, SoundStage,
+    };
     pub use ab_ecs::{Entity, Material, MeshId, Node, Scene};
     pub use ab_input::{InputState, KeyCode, PointerButton, TouchPoint};
     pub use ab_math::{Aabb, Camera3D, Mat4, Quat, Ray, Transform, Vec2, Vec3, Vec4};

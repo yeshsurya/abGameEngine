@@ -71,6 +71,7 @@ pub struct MudLabGame {
     pitch: f32,
     distance: f32,
     focus: Vec3,
+    ear: PhysicsEar,
 }
 
 impl Default for MudLabGame {
@@ -100,6 +101,7 @@ impl Default for MudLabGame {
             pitch: 0.5,
             distance: 8.0,
             focus: Vec3::ZERO,
+            ear: PhysicsEar::new(),
         }
     }
 }
@@ -419,6 +421,9 @@ impl Game for MudLabGame {
     fn update(&mut self, ctx: &mut AppContext, dt: f32) {
         self.handle_input(ctx, dt);
         self.simulate(f64::from(dt));
+        ctx.audio.with_stage(|stage| {
+            self.ear.listen_world(stage, &mut self.world, dt);
+        });
         self.frame += 1;
         if self.frame % 300 == 0 {
             ab_engine::log::info!("{}", self.describe());

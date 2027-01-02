@@ -74,6 +74,7 @@ pub struct GravityLabGame {
     pitch: f32,
     distance: f32,
     focus: Vec3,
+    ear: PhysicsEar,
 }
 
 impl Default for GravityLabGame {
@@ -97,6 +98,7 @@ impl Default for GravityLabGame {
             pitch: 0.2,
             distance: 8.0,
             focus: Vec3::ZERO,
+            ear: PhysicsEar::new(),
         }
     }
 }
@@ -349,8 +351,11 @@ impl Game for GravityLabGame {
         self.build();
     }
 
-    fn fixed_update(&mut self, _ctx: &mut AppContext, dt: f32) {
+    fn fixed_update(&mut self, ctx: &mut AppContext, dt: f32) {
         self.simulate(f64::from(dt));
+        ctx.audio.with_stage(|stage| {
+            self.ear.listen_world(stage, &mut self.world, dt);
+        });
     }
 
     fn update(&mut self, ctx: &mut AppContext, _dt: f32) {
